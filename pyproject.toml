@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "Cython>=3.1,<4"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opt3mf"
+version = "0.1.0"
+description = "Print settings and toolpath optimizer for Bambu Studio projects."
+readme = "README.md"
+requires-python = ">=3.11"
+classifiers = ["Operating System :: MacOS :: MacOS X"]
+license = "GPL-3.0-only"
+dependencies = ["pyclipper>=1.4,<2"]
+
+[project.optional-dependencies]
+experimental = ["scipy>=1.11,<2"]
+
+[project.scripts]
+opt3mf = "opt3mf.cli:main"
+
+[tool.setuptools]
+packages = ["opt3mf"]
+
+[tool.setuptools.package-data]
+opt3mf = ["gcode.pxd", "section_scoring.pxd", "quality.pxd", "geometry_checks.pxd"]

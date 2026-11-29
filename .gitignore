@@ -1,0 +1,4 @@
+/build/
+/opt3mf.egg-info/
+/opt3mf/*.so
+/opt3mf/*.pyd
