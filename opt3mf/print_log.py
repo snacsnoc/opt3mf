@@ -127,7 +127,8 @@ def cmd_log(args: argparse.Namespace) -> int:
         changes = []
     changed = sorted({c["key"] for c in changes}) + (
         ["geometry_or_regions"] if prov.get("reoriented") or prov.get("regions_applied") else []) + (
-        ["toolpath_rewrite"] if printed_package and (record.get("selected_pct") or record.get("routing_strategy")) else [])
+        ["toolpath_rewrite"] if printed_package and (
+            record.get("toolpath_rewritten") or record.get("selected_pct") or record.get("routing_strategy")) else [])
     if args.confirmed_knob and (not args.issue or prov.get("variant") != "optimized"
                                 or not prov.get("experiment") or changed != [args.confirmed_knob]):
         raise ValueError("--confirmed-knob requires a recorded defect on a single-setting paired optimization")

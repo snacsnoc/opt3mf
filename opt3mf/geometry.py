@@ -12,6 +12,11 @@ from xml.etree import ElementTree as ET
 
 from .project import MODEL_SETTINGS, MODIFIER_SUBTYPES, checked_zip_names, component_path, primary_model_path
 
+try:
+    from ._contacts import inside_ring as _native_inside_ring
+except ImportError:
+    _native_inside_ring = None
+
 Vec3 = tuple[float, float, float]
 Mat3 = tuple[Vec3, Vec3, Vec3]
 Triangle = tuple[Vec3, Vec3, Vec3]
@@ -73,7 +78,6 @@ def _transform_vertex(v: Vec3, mat: Mat3, trans: Vec3) -> Vec3:
 
 
 def extract_triangles(project_path) -> dict[str, list[Triangle]]:
-    # world-space triangles grouped by object ID
     triangles: dict[str, list[Triangle]] = {}
     for oid, mesh in iter_placement_triangles(project_path):
         triangles.setdefault(oid, []).extend(mesh)
@@ -293,6 +297,8 @@ def _slice_loops(triangles: list[Triangle], z: float, *, oriented=False) -> list
 
 
 def _inside_ring(point, ring):
+    if _native_inside_ring is not None and (inside := _native_inside_ring(point, ring)) is not NotImplemented:
+        return inside
     x, y = point
     return sum((ay > y) != (by > y) and x < ax + (bx - ax) * (y - ay) / (by - ay)
                for (ax, ay), (bx, by) in zip(ring, ring[1:] + ring[:1])) % 2 == 1

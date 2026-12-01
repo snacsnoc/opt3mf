@@ -1,5 +1,3 @@
-"""Print-quality proxies measured on toolpaths of one slice (slopes, walls, air, top, bottom)."""
-
 from __future__ import annotations
 
 import hashlib
@@ -637,7 +635,6 @@ def shell_regression(base: dict, candidate: dict, minimums: dict) -> str | None:
 
 
 def score(run: dict | None, base: dict | None, *, measured_shell=False) -> dict | None:
-    """Compare geometric proxies. Replay speed remains diagnostic evidence."""
     if not run or not base or run.get("v") != base.get("v"):
         return None
     lower_is_better = {"slopes": ("step_um",), "walls": ("seams_per_100mm",),

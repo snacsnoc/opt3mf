@@ -1,5 +1,3 @@
-"""Voxel stress directions and paired, bounded Bambu infill modifier meshes."""
-
 import io
 import math
 import re
@@ -12,6 +10,7 @@ from .gcode import road_z
 from .project import MODEL_SETTINGS, Project
 from .runtime import timed
 from .section_scoring import PART
+from .slicer import round_sparse_density
 
 _CUBE_VERTS = [(x, y, z) for z in (-1, 1) for y in (-1, 1) for x in (-1, 1)]
 _CUBE_FACES = (
@@ -97,7 +96,7 @@ def match_mass(allocation, ratio, native_density, nozzle, measured):
         bound = other["densities"]["hot"]
         if (ratio - 1) * (other_ratio - 1) < 0 and min(hot, target) < bound < max(hot, target):
             target = bound
-    mid = round((hot + target) / 2, 1)
+    mid = round_sparse_density((hot + target) / 2)
     return {**allocation, "densities": {**densities, "hot": mid}} if mid != hot else None
 
 

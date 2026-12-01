@@ -1,4 +1,4 @@
-"""Identify interruptions between deposited roads using the motion planner's own clock."""
+"""Measure travel, retractions and other interruptions in motion replay."""
 
 from __future__ import annotations
 

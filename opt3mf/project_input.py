@@ -174,7 +174,7 @@ def prepare_input(args):
     raw_stl = project.kind == "stl"
     assumed_setup = project.kind in ("stl", "geometry_3mf")
     if assumed_setup:
-        print(f"Bootstrapping {project.kind} to a Bambu 3MF...")
+        print(f"Preparing {project.kind} input for Bambu Studio...")
         defaults = dict(A1_MINI_DEFAULTS)
         if args.printer and args.printer != defaults["printer"]:
             profiles = find_bambu_profiles()
@@ -205,7 +205,6 @@ def prepare_input(args):
     if not any(p["plate"] == args.plate and p["objects"] for p in info["plates"]):
         raise ValueError(f"populated plate {args.plate} not found")
 
-    # Register the final preset differences before any baseline or candidate is sliced.
     settings = register_preset_overrides(project.print_settings)
     replaced = ({PROJECT_SETTINGS: json.dumps(settings, indent=4, ensure_ascii=False).encode() + b"\n"}
                 if settings != project.print_settings else {})
