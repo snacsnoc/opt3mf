@@ -1,0 +1,13 @@
+/.venv/
+/venv/
+/build/
+/dist/
+/result.json
+*.egg-info/
+__pycache__/
+/.pytest_cache/
+/.ruff_cache/
+*.py[cod]
+/opt3mf/*.so
+/opt3mf/*.pyd
+.DS_Store
