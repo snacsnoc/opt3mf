@@ -322,15 +322,18 @@ def _absent_motion_feature(recipe, reference, config):
 
 
 def _proposal_prior(recipe, reference, config):
-    from .search import A1_MINI_CATALOG, material_prior, native_motion_catalog, recoverable_seconds
+    from .search import A1_MINI_CATALOG, _flow_speed_ceiling, material_prior, native_motion_catalog, recoverable_seconds
 
     if reference is None or recipe.keys() != {"settings"}:
         return None
     original = reference.get("recipe", {})
     if original.keys() - {"settings"}:
         return None
+    parent_settings = original.get("settings", {})
+    child_settings = recipe["settings"]
+    changed = parent_settings.keys() | child_settings.keys()
     effective = {k: str(v) if isinstance(v, (int, float)) else v
-                 for k, v in {**config, **original.get("settings", {})}.items()}
+                 for k, v in {**config, **parent_settings}.items()}
     analysis = {"config": effective, "feature_s": reference.get("feature_s", {}),
                 "bottlenecks": reference.get("feature_motion", {}),
                 "volumes": reference.get("volume_by_feature", {}),
@@ -342,12 +345,15 @@ def _proposal_prior(recipe, reference, config):
     priors = []
     for knob in A1_MINI_CATALOG:
         name = knob["key"]
-        if name not in recipe["settings"] or name not in effective:
+        if name not in changed or name not in effective:
             continue
         feature = knob.get("feature")
         if feature and feature not in analysis["feature_s"] and feature not in analysis["bottlenecks"]:
             continue
-        value = str(recipe["settings"][name])
+        target = child_settings.get(name, config.get(name))
+        if target is None:
+            continue
+        value = str(target)
         if value == str(effective[name]):
             continue
         if (name == "filament_max_volumetric_speed" and not analysis["bottlenecks"]
@@ -363,6 +369,8 @@ def _proposal_prior(recipe, reference, config):
         bounded = native_motion_catalog([{**knob, "values": [value]}], effective, set())
         if not bounded:
             continue
+        if name in ("top_surface_speed", "outer_wall_speed"):
+            bounded[0]["speed_ceiling"] = _flow_speed_ceiling(effective, name, math.inf)
         volume_share = (sum(analysis["volumes"].values()) / reference["plate_volume_mm3"]
                         if reference.get("plate_volume_mm3") else 1)
         priors.append(min(.25, recoverable_seconds(bounded[0], value, analysis, cruise_only=False) / seconds)
@@ -1092,7 +1100,7 @@ def run_search(
         if (control_geometry.get("hole_intrusion") or control_geometry.get("opening_deviation_sections")
                 or control_geometry.get("baseline_opening_deviations")):
             families["hole clearance"].extend(compensation)
-    from .search import A1_MINI_CATALOG
+    from .search import A1_MINI_CATALOG, FEATURE_MOTION_KEYS
 
     proposal_priors = {}
     object_configs = {oid: {k: Project._setting_text(v) for k, v in
@@ -1102,8 +1110,8 @@ def run_search(
                         if all(project.get_effective(knob["key"], oid) == baseline.config.get(knob["key"])
                                for oid in eligible)}
 
-    def relevance(family, recipe):
-        parent_sha = refinement_parents.get((family, key(recipe)))
+    def relevance(family, recipe, parent_sha=None):
+        parent_sha = parent_sha or refinement_parents.get((family, key(recipe)))
         identity = (family, key(recipe), parent_sha)
         if identity not in proposal_priors:
             reference = measured_rows.get(parent_sha) if parent_sha else (
@@ -1112,7 +1120,17 @@ def run_search(
             value = None
             if reference is not None and not recipe.keys() - {"settings", "object_settings"}:
                 pieces = _by_object(reference)
-                if (pieces and (recipe.get("object_settings") or reference["recipe"].get("object_settings")
+                if (single and not protected and not reference["recipe"].keys() - {"settings", "object_settings"}
+                        and (parent_sha or recipe.get("object_settings") or not settings.keys() <= uniform_settings)):
+                    oid = selected[0][0]
+                    parent_edits, child_edits = (
+                        {c.key: Project._setting_text(c.value) for c in _recipe_changes(project, plate, r)
+                         if c.object_id in (None, oid)}
+                        for r in (reference["recipe"], recipe)
+                    )
+                    value = _proposal_prior({"settings": child_edits},
+                                            dict(reference, recipe={"settings": parent_edits}), object_configs[oid])
+                elif (pieces and (recipe.get("object_settings") or reference["recipe"].get("object_settings")
                                 or not settings.keys() <= uniform_settings)
                         and not reference["recipe"].keys() - {"settings", "object_settings"}):
                     values = []
@@ -1121,7 +1139,7 @@ def run_search(
                         _recipe_changes(project, plate, r) for r in (reference["recipe"], recipe))
                     for oid, piece in pieces.items():
                         edits = {c.key: Project._setting_text(c.value) for c in proposed_changes if c.object_id in (None, oid)}
-                        if oid not in object_configs or not edits:
+                        if oid not in object_configs:
                             continue
                         parent_settings = {c.key: Project._setting_text(c.value) for c in parent_changes if c.object_id in (None, oid)}
                         evidence = dict(piece, recipe={"settings": parent_settings}, replay_s=reference["replay_s"],
@@ -1221,6 +1239,8 @@ def run_search(
             return False
         return True
 
+    productive_parents, parent_motion = set(), {}
+
     def record_search_feedback(row):
         if not (sha := row.get("gcode_sha256")):
             return
@@ -1237,12 +1257,52 @@ def run_search(
             family_gains[family] = max(family_gains.get(family, 0), gain)
         if productive:
             productive_families[family] += 1
+            productive_parents.add(row["sha256"])
         measured_hashes.add(sha)
         if feasible:
             measured_deposition.add(deposition)
             measured_rows[row["sha256"]] = row
 
     def frontier_recipes():
+        if single and not protected:
+            oid = selected[0][0]
+            pinned = project.object_overrides(oid)
+            for parent in parents:
+                sha = parent["sha256"]
+                recipe = parent["recipe"]
+                if sha not in productive_parents or recipe.keys() - {"settings", "object_settings"}:
+                    continue
+                if sha not in parent_motion:
+                    ranked = {}
+                    minimum = max(control["tolerance_s"], parent["tolerance_s"]) / parent["replay_s"]
+                    local = recipe.get("object_settings", {}).get(oid, {})
+                    for _, recipes in base_families:
+                        for variant in recipes:
+                            if variant.keys() == {"settings"}:
+                                settings = variant["settings"]
+                            elif variant.keys() == {"object_settings"} and variant["object_settings"].keys() == {oid}:
+                                settings = variant["object_settings"][oid]
+                            else:
+                                continue
+                            if len(settings) != 1:
+                                continue
+                            name, value = next(iter(settings.items()))
+                            if (name not in FEATURE_MOTION_KEYS or name in pinned
+                                    or float(value) >= defect_caps.get(name, math.inf)):
+                                continue
+                            if name in local:
+                                variant = {"object_settings": {oid: settings}}
+                            if child := combine(recipe, variant, replace=True):
+                                identity = key(child)
+                                if identity in ranked:
+                                    continue
+                                prior = relevance("frontier refinement", child, sha)
+                                if prior is not None and prior > minimum:
+                                    ranked[identity] = (prior, child)
+                    parent_motion[sha] = [child for _, child in sorted(ranked.values(), key=lambda pair: -pair[0])]
+                for child in parent_motion[sha]:
+                    refinement_parents["frontier refinement", key(child)] = sha
+                    yield child
         for parent in parents:
             for _, recipes in base_families:
                 for variant in recipes:
