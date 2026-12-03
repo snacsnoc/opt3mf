@@ -2168,9 +2168,9 @@ def run_search(
                 seconds, edits, motion = a.total_s, {}, {"reason": "native fallback", "edit_rejection": edit_rejection}
                 row, bridge_issue, issue = evaluate_publication(row, final, seconds, motion, False)
 
-            if row["sha256"] != control["sha256"] and not bridge_issue:
-                fresh_scores.append({"sha256": row["sha256"], "score": row["score"]})
-            if not bridge_issue:
+            if not issue and not bridge_issue:
+                if row["sha256"] != control["sha256"]:
+                    fresh_scores.append({"sha256": row["sha256"], "score": row["score"]})
                 path_rows.append(row)
             if issue:
                 proposal["fresh_bridge_rejection"] = issue
@@ -2188,7 +2188,8 @@ def run_search(
                     except ERRORS as exc:
                         trial.update(status="package rejected", reason=str(exc))
                         if isinstance(exc, OSError):
-                            record_failure({"family": child["toolpath_strategy"], "sha256": state.sha256, "reason": str(exc)})
+                            record_failure({"family": child["toolpath_strategy"], "sha256": state.sha256,
+                                            "reason": str(exc), "stage": "toolpath variant"})
         except ERRORS as exc:
             record_failure({"family": row["family"], "sha256": row["sha256"], "reason": str(exc)}, deduplicate=True)
             print(f"  Publication failed for {row['family']}: {exc}", flush=True)
@@ -2220,16 +2221,17 @@ def run_search(
     rejected = ({v["sha256"] for _, v in shortlisted if v["status"] in ("geometry_rejected", "bridge_rejected")}
                 | rejected_geometry | {r["sha256"] for r in history if "early_geometry_rejection" in r})
     fresh_ids = {r["sha256"] for r in path_rows}
+    fresh_scored_ids = {f["sha256"] for f in fresh_scores}
+    failed_native = {r["sha256"] for r in failures if "stage" not in r} - fresh_scored_ids
     checked_rows = [
         {**r, "geometry_checks": v["geometry_checks"]} for r, v in shortlisted
-        if v["status"] == "completed" and r["sha256"] not in rejected | fresh_ids
+        if v["status"] == "completed" and r["sha256"] not in rejected | fresh_ids | failed_native
         and not r.get("fresh_bridge_rejection")
     ] + path_rows
     checked_ids = {r["sha256"] for r in checked_rows} | {r["sha256"] for r in [control, *history] if r.get("geometry_feasible")}
     unchecked = [r["sha256"] for r in [control, *history] if "score" in r and r["sha256"] not in checked_ids | rejected]
     pareto = frontier(checked_rows)
     publication_errors = {r["sha256"]: r["reason"] for r in failures}
-    fresh_scored_ids = {f["sha256"] for f in fresh_scores}
     fastest_viable = [
         dict(sha256=r["sha256"], recipe=r["recipe"], replay_s=r["replay_s"], grams=r["grams"],
              score=r["score"], capacity_ratios=r["capacity_ratios"], geometry_checks=r["geometry_checks"],
@@ -2238,7 +2240,7 @@ def run_search(
                  else "not selected for fresh publication by speed–strength ranking"
              ))
         for r in sorted(
-            (r for r in history if "score" in r and r.get("geometry_feasible") and r["sha256"] not in rejected
+            (r for r in history if "score" in r and r.get("geometry_feasible") and r["sha256"] not in rejected | failed_native
              and r["sha256"] != state.sha256
              and not r.get("fresh_bridge_rejection")),
             key=lambda r: r["replay_s"],
