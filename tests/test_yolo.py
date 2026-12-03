@@ -8,6 +8,17 @@ from opt3mf.geometry_checks import bed_limits
 
 
 class YoloTests(unittest.TestCase):
+    def test_pending_counts_as_coverage_without_measured_gain(self):
+        walls = [{"settings": {"wall_loops": str(n)}} for n in (2, 3)]
+        surfaces = [{"settings": {"top_surface_speed": str(v)}} for v in (250, 200)]
+        families = {"walls": walls, "surface": surfaces}
+        pending = [{"family": "walls", "recipe": walls[0], "score": 100}]
+        self.assertEqual(yolo.next_trial(families, [], pending=pending), ("surface", surfaces[0]))
+        measured = [{"family": "surface", "recipe": surfaces[0], "score": 1, "gcode_sha256": "done"}]
+        self.assertEqual(yolo.next_trial(families, measured, pending=pending), ("surface", surfaces[1]))
+        self.assertEqual(yolo.next_trial({"walls": walls}, [], pending=pending), ("walls", walls[1]))
+        self.assertEqual(yolo.next_trial({"walls": walls}, [], pending=()), ("walls", walls[0]))
+
     def test_measured_cooling_and_motion_gains_combine(self):
         stock = {"sha256": "stock", "recipe": {}, "score": 1, "replay_s": 100, "tolerance_s": 1}
         parents = [
