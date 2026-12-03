@@ -414,17 +414,26 @@ def next_trial(families, history, *, exclude=None, family_weights=None, relevanc
 
 
 def _unsupported_flow(row, env, control):
+    replay = row.get("peak_replay_flow_by_tool", {})
+    uncertain = row.get("uncertain_motion_flow_by_tool", {})
+    stock = {tool: peak for tool, peak in control.get("peak_replay_flow_by_tool", {}).items()
+             if tool not in control.get("uncertain_motion_flow_by_tool", {})}
     if env.get("multi_filament"):
-        stock = control.get("peak_commanded_flow_by_tool", {})
+        # Print logs validate a flow cap only for single-filament prints.
         for tool, peak in row["peak_commanded_flow_by_tool"].items():
             nominal = _tool_setting(env, "filament_max_volumetric_speed", int(tool), 0)
             supported = max(nominal, stock.get(tool, 0))
-            if peak > supported * 1.001:
-                return f"tool {tool} commanded flow exceeds stock or nominal flow ({supported:g} mm3/s)"
+            if max(replay.get(tool, peak), uncertain.get(tool, 0)) > supported * 1.001:
+                return f"tool {tool} flow exceeds stock replay or nominal flow ({supported:g} mm3/s)"
         return None
-    supported = max(env["nominal_flow"], env["calibrated_flow"], control.get("peak_commanded_flow", 0))
-    if supported > 0 and row.get("peak_commanded_flow", 0) > supported * 1.001:
-        return f"commanded flow exceeds stock or calibrated flow ({supported:g} mm3/s)"
+    supported = max((cap for cap in (env["nominal_flow"], env["calibrated_flow"], *stock.values())
+                     if 0 < cap < math.inf), default=0)
+    if not supported:
+        return "no usable filament flow limit or stock replay bound"
+    peak = max(replay.values(), default=row.get("peak_commanded_flow", 0))
+    peak = max(peak, max(uncertain.values(), default=0))
+    if peak > supported * 1.001:
+        return f"flow exceeds stock replay, nominal or calibrated flow ({supported:g} mm3/s)"
 
 
 def _productive_trial(row, parent):
@@ -535,13 +544,28 @@ def observations(result, a, cases, rotation, single, env, offset, section_cache=
     )
     flow = _first(a.config, "filament_max_volumetric_speed")
     tool_peaks = {}
-    if env.get("multi_filament"):
-        for (feature, tool), commanded in a.commanded_flow_by_feature_tool.items():
-            if a.features[feature] in deposition.BUILD:
-                tool = str(tool)
-                tool_peaks[tool] = max(commanded, tool_peaks.get(tool, 0))
+    replay_peaks = {}
+    uncertain_motion = {}
+    incomplete_replay = set()
+    for identity, commanded in a.commanded_flow_by_feature_tool.items():
+        feature, tool = identity
+        if a.features[feature] in deposition.BUILD:
+            tool = str(tool)
+            tool_peaks[tool] = max(commanded, tool_peaks.get(tool, 0))
+            replay = a.replay_flow_by_feature_tool.get(identity, 0)
+            if identity in a.uncertain_replay_flow:
+                uncertain_motion[tool] = max(uncertain_motion.get(tool, 0), a.uncertain_replay_flow[identity])
+            if feature in a.uncertain_extrusion_features or not 0 < replay < math.inf:
+                incomplete_replay.add(tool)
+            else:
+                replay_peaks[tool] = max(replay_peaks.get(tool, 0), replay)
+    for tool in incomplete_replay:
+        replay_peaks.pop(tool, None)
+    if incomplete_replay and not env.get("multi_filament"):
+        replay_peaks.clear()
     return dict(
-        peak_commanded_flow_by_tool=tool_peaks,
+        peak_commanded_flow_by_tool=tool_peaks, peak_replay_flow_by_tool=replay_peaks,
+        uncertain_motion_flow_by_tool=uncertain_motion,
         quality=measured_quality,
         replay_s=a.total_s, grams=result.grams, near_cap_s=a.near_cap_s, above_nominal_commanded_s=above,
         peak_commanded_flow=peak, configured_flow=flow, above_nominal_flow_setting=flow > env["nominal_flow"],
