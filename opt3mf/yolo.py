@@ -163,6 +163,7 @@ def seeds(control, env, rotations, can_change_global, *, protected_regions=False
         yield setting("infill raster", **recipe)
 
     pairs = tuple(wall_pairs(nozzle))
+    yield from (setting("wall geometry", wall_loops=count) for count in (2, 3, 4, 5))
     for count, width in pairs:
         yield setting("wall geometry", wall_loops=count, inner_wall_line_width=width)
     for walls, width in pairs[:3]:
@@ -183,6 +184,7 @@ def seeds(control, env, rotations, can_change_global, *, protected_regions=False
     yield from (setting("supports", enable_support=e, support_type=k, support_on_build_plate_only="1")
                 for e, k in ((0, "normal(auto)"), (1, "tree(auto)")))
     yield setting("adhesion", brim_type="no_brim", brim_width="0")
+    yield from (setting("seam position", seam_position=position) for position in ("aligned", "nearest", "back"))
     yield from (setting("perimeters", wall_generator=g, wall_sequence=o)
                 for o, g in product(("inner wall/outer wall", "outer wall/inner wall"), ("arachne", "classic")))
     if env["speed"] > 0:
