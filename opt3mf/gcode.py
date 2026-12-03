@@ -100,7 +100,7 @@ class WallTrace:
 
 class _Block:
     __slots__ = ("dist", "accel", "cruise", "entry", "max_entry", "safe",
-                 "acc_until", "dec_after", "cr", "role", "layer", "mtype", "prepare", "seg", "nseg", "volume_per_mm", "flow_cap", "command", "line", "routing")
+                 "acc_until", "dec_after", "cr", "role", "layer", "mtype", "prepare", "seg", "nseg", "tool", "volume_per_mm", "flow_cap", "command", "flow_bound", "line", "routing")
 
     def __init__(self):
         self.routing = None
@@ -113,7 +113,8 @@ class _Block:
         self.mtype = TOOLCHANGE
         self.seg = -1
         self.nseg = 1
-        self.volume_per_mm = self.flow_cap = self.command = 0.0
+        self.tool = 0
+        self.volume_per_mm = self.flow_cap = self.command = self.flow_bound = 0.0
 
 
 def _trapezoid(b: _Block, entry: float, exit_: float) -> None:
@@ -345,6 +346,8 @@ class Analysis:
         self.layer_time: dict[int, float] = {}
         self.layer_role_time: dict[tuple[int, int], float] = {}
         self.commanded_flow_by_feature_tool = {}
+        self.replay_flow_by_feature_tool = {}
+        self.uncertain_replay_flow = {}
         self.extrusion_mm_by_feature_tool: dict[tuple[int, int], float] = {}
         self.extruded_mm = 0.0
 
@@ -852,7 +855,7 @@ def analyze(
     profile_speed = [0.0] * 4
     max_a = [0.0] * 4
     jerk = [0.0] * 4
-    min_extruding = min_travel = 0.0
+    min_extruding = min_travel = max_possible_min_extruding = 0.0
     max_accel = max_travel = max_retract = 0.0
     accel = travel_accel = retract_accel = 0.0
     fil_area = math.pi * (1.75 / 2) ** 2
@@ -862,7 +865,7 @@ def analyze(
     trace_accels = (accel, travel_accel, retract_accel)
 
     def load_config():
-        nonlocal min_extruding, min_travel, max_accel, max_travel, max_retract
+        nonlocal min_extruding, min_travel, max_possible_min_extruding, max_accel, max_travel, max_retract
         nonlocal accel, travel_accel, retract_accel, fil_area, load_time, unload_time, prepare_comp
         nonlocal tool_cap, trace_limits, trace_accels
         limits = _decode_replay_config(cfg, filament)
@@ -870,6 +873,7 @@ def analyze(
         max_a[:] = limits.axis_accelerations
         jerk[:] = limits.axis_jerk
         min_extruding, min_travel = limits.minimum_rates
+        max_possible_min_extruding = min_extruding
         max_accel, max_travel, max_retract = limits.acceleration_limits
         accel, travel_accel, retract_accel = limits.initial_accelerations
         trace_limits, trace_accels = limits.axis_speeds, limits.initial_accelerations
@@ -877,7 +881,7 @@ def analyze(
         load_time, unload_time, prepare_comp = limits.load_time, limits.unload_time, limits.prepare_comp
 
     sx = sy = sz = se = 0.0
-    modal_feedrate = 0.0
+    modal_feedrate = max_possible_feedrate = 0.0
     travel_arcs = None
     speed_factor = 1.0
     flow_factor = 1.0
@@ -906,6 +910,8 @@ def analyze(
     ambiguous = set()
     wall_state = {"X", "Y", "Z", "xyz", "emode", "tool", "F", "feed", "flow", "units", "linear_e",
                   "limitX", "limitY", "limitZ", "limitE"}
+    motion_limits = {"accel", "travel_accel", "retract_accel", "min_extruding", "min_travel"}
+    motion_limits.update(prefix + axis for prefix in ("limit", "accel", "jerk") for axis in "XYZE")
     conditional_states = []
     z_offsets = (0.,0.)
     outer_wall = res._id(res.features, "Outer wall")
@@ -915,6 +921,7 @@ def analyze(
     p_exit = (0.0, 0.0, 0.0)
 
     blocks: list[_Block] = []
+    optional_stop = False
     committed_entry = -1.0
     refresh_at = REFRESH
     pending: list[list] = []
@@ -1037,6 +1044,14 @@ def analyze(
                 res.prepare_s += t
             if b.seg >= 0:
                 if b.mtype == EXTRUDE:
+                    identity = res.feat[b.seg], b.tool
+                    speed = res.speed[b.seg]
+                    peak_flow = res.flow[b.seg] * b.cr / speed if speed > 0 else math.inf
+                    peaks = res.replay_flow_by_feature_tool
+                    peaks[identity] = max(peaks.get(identity, 0.), peak_flow)
+                    if optional_stop:
+                        uncertain = res.uncertain_replay_flow
+                        uncertain[identity] = max(uncertain.get(identity, 0), b.flow_bound)
                     if b.nseg == 1:
                         seg_time[b.seg] += move_t
                     else:
@@ -1145,6 +1160,10 @@ def analyze(
             accel=accel,
             travel_accel=travel_accel,
             retract_accel=retract_accel,
+            min_extruding=min_extruding,
+            min_travel=min_travel,
+            **{"accel" + axis: v for axis, v in zip("XYZE", max_a)},
+            **{"jerk" + axis: v for axis, v in zip("XYZE", jerk)},
             **{"limit" + axis: v for axis, v in zip("XYZE", max_v)},
             **wall_modes,
         )
@@ -1197,14 +1216,14 @@ def analyze(
             seam_pending = True
 
     def parse_axes(tokens) -> dict:
-        nonlocal modal_feedrate
+        nonlocal modal_feedrate, max_possible_feedrate
         axes = {}
         for tok in tokens:
             k = tok[0]
             if k in "XYZE":
                 axes[k] = _motion_number(tok, line_number)
             elif k == "F":
-                modal_feedrate = _motion_feedrate(tok, line_number)
+                modal_feedrate = max_possible_feedrate = _motion_feedrate(tok, line_number)
         return axes
 
     @cython.locals(b=_Block, dist=cython.double, inv=cython.double, acc=cython.double,
@@ -1234,7 +1253,16 @@ def analyze(
         b.layer = layer_id
         b.mtype = mtype
         b.prepare = prepare
+        b.tool = max(0, filament)
         b.seg, b.nseg = seg, nseg
+        if seg >= 0 and mtype == EXTRUDE:
+            upper_feedrate = max_possible_feedrate * speed_factor
+            b.flow_bound = de * fil_area * flow_factor * inv * max(upper_feedrate, max_possible_min_extruding)
+            if (upper_feedrate > feedrate or max_possible_min_extruding > min_extruding
+                    or not ambiguous.isdisjoint(motion_limits)):
+                identity = feat, b.tool
+                uncertain = res.uncertain_replay_flow
+                uncertain[identity] = max(uncertain.get(identity, 0), b.flow_bound)
         if record_part and res.roles[b.role] in PART_ROLES and not prepare:
             b.volume_per_mm = de * fil_area * flow_factor * inv
             b.flow_cap, b.command = tool_cap, feedrate
@@ -1547,15 +1575,16 @@ def analyze(
         c1 = cmd[:1]
         if conditional_depth or ambiguous or cmd == "M622":
             if cmd == "M622":
-                conditional_states.append((modal_state(), ambiguous.copy(),z_offsets))
+                conditional_states.append((modal_state(), ambiguous.copy(), z_offsets,
+                                           max_possible_min_extruding, max_possible_feedrate))
             elif cmd == "M623" and conditional_states:
-                old, unknown, skipped_z = conditional_states.pop()
+                old, unknown, skipped_z, skipped_minimum, skipped_feedrate = conditional_states.pop()
+                max_possible_min_extruding = max(max_possible_min_extruding, skipped_minimum)
+                max_possible_feedrate = max(max_possible_feedrate, skipped_feedrate)
                 if path_trace is not None:
                     z_offsets=(min(z_offsets[0],old["Z"]+skipped_z[0]-sz),max(z_offsets[1],old["Z"]+skipped_z[1]-sz))
                 ambiguous.update(unknown)
                 ambiguous.update(k for k, v in modal_state().items() if v != old[k])
-            elif cmd == "M203":
-                ambiguous.difference_update("limit" + w[0] for w in code[1:] if len(w) > 1)
             elif cmd == "M204":
                 words = {w[0] for w in code[1:]}
                 if "S" in words:
@@ -1688,7 +1717,7 @@ def analyze(
                 elif k == "R":
                     radius_word = _motion_number(tok, line_number)
                 elif k == "F":
-                    modal_feedrate = _motion_feedrate(tok, line_number)
+                    modal_feedrate = max_possible_feedrate = _motion_feedrate(tok, line_number)
             ex, ey, ez, ee = target(ax)
             error = f"unsupported or malformed {cmd} arc at G-code line {line_number + 1}"
             ccw = cmd == "G3"
@@ -1752,6 +1781,7 @@ def analyze(
                     if value < 0:
                         raise ReplayError(f"negative motion limit {tok!r} at G-code line {line_number + 1}")
                     dest["XYZE".index(tok[0])] = value
+                    ambiguous.discard(("accel" if cmd == "M201" else "limit") + tok[0])
             if cmd == "M203":
                 trace_limits = tuple(max_v)
         elif cmd == "M205":
@@ -1764,16 +1794,22 @@ def analyze(
                     raise ReplayError(f"negative motion limit {tok!r} at G-code line {line_number + 1}")
                 if k == "X":
                     jerk[0] = jerk[1] = v
+                    ambiguous.difference_update(("jerkX", "jerkY"))
                 elif k == "Y":
                     jerk[1] = v
+                    ambiguous.discard("jerkY")
                 elif k == "Z":
                     jerk[2] = v
+                    ambiguous.discard("jerkZ")
                 elif k == "E":
                     jerk[3] = v
+                    ambiguous.discard("jerkE")
                 elif k == "S":
-                    min_extruding = v
+                    min_extruding = max_possible_min_extruding = v
+                    ambiguous.discard("min_extruding")
                 elif k == "T":
                     min_travel = v
+                    ambiguous.discard("min_travel")
         elif cmd == "G4" or cmd == "M400":
             secs = 0.0
             found = False
@@ -1785,7 +1821,12 @@ def analyze(
                         raise ReplayError(f"negative wait at G-code line {line_number + 1}")
                     secs += duration * (0.001 if tok[0] == "P" else 1.0)
             if found or cmd == "M400":
+                if cmd == "M400" and conditional_depth and blocks:
+                    # Skipping the wait can carry speed across the drain.
+                    optional_stop = True
                 calculate_time(0)
+                if not conditional_depth:
+                    optional_stop = False
                 if found:
                     calculate_time(0, secs, None)
                 if path_trace is not None:

@@ -6,9 +6,9 @@ cdef double _motion_feedrate(str word, Py_ssize_t line_number) except *
 
 cdef class _Block:
     cdef public double dist, accel, cruise, entry, max_entry, safe, acc_until, dec_after, cr
-    cdef public double volume_per_mm, flow_cap, command
+    cdef public double volume_per_mm, flow_cap, command, flow_bound
     cdef public bint prepare
-    cdef public Py_ssize_t role, layer, mtype, seg, nseg, line
+    cdef public Py_ssize_t role, layer, mtype, seg, nseg, line, tool
     cdef public object routing
 
 @cython.locals(a=double, cruise=double, d=double, acc_d=double, dec_d=double,

@@ -48,10 +48,13 @@ class YoloTests(unittest.TestCase):
         row = {"configured_flow": 22, "peak_commanded_flow": 29.7}
         env = {"nominal_flow": 22, "calibrated_flow": 0}
         self.assertIsNotNone(yolo._unsupported_flow(row, env, {}))
-        self.assertIsNone(yolo._unsupported_flow(row, env, row))
+        self.assertIsNotNone(yolo._unsupported_flow(row, {**env, "nominal_flow": 0}, {}))
+        stock = {**row, "peak_replay_flow_by_tool": {"0": 21}}
+        candidate = {"peak_commanded_flow": 27, "peak_replay_flow_by_tool": {"0": 25}}
+        self.assertIsNotNone(yolo._unsupported_flow(candidate, env, stock))
         self.assertIsNone(yolo._unsupported_flow(row, {**env, "calibrated_flow": 30}, {}))
         multi = {**env, "multi_filament": True, "filament_max_volumetric_speed": [22, 12]}
-        stock = {"peak_commanded_flow_by_tool": {"0": 22, "1": 12}}
+        stock = {"peak_replay_flow_by_tool": {"0": 22, "1": 12}}
         self.assertIn("tool 1", yolo._unsupported_flow({"peak_commanded_flow_by_tool": {"1": 20}}, multi, stock))
 
     def test_flow_extrapolation_with_hard_machine_bounds(self):
