@@ -305,6 +305,22 @@ def geometry_failure_site(message, kind, evidence=None):
     return f"{kind}: {feature}" + (f" near Z {round(float(z[1]))} mm" if z else "")
 
 
+def _absent_motion_feature(recipe, reference, config):
+    if reference is None or recipe.keys() != {"settings"}:
+        return False
+    parent = reference.get("recipe", {})
+    if parent.keys() - {"settings"}:
+        return False
+    effective = {**config, **parent.get("settings", {})}
+    changed = {k for k, v in recipe["settings"].items()
+               if Project._setting_text(effective.get(k)) != Project._setting_text(v)}
+    # Other catalog settings can control several Studio roles, including perimeter paths.
+    if len(changed) != 1 or not changed <= {"sparse_infill_speed", "sparse_infill_acceleration"}:
+        return False
+    motion, times = reference.get("feature_motion"), reference.get("feature_s")
+    return bool(motion and times and "Sparse infill" not in motion and "Sparse infill" not in times)
+
+
 def _proposal_prior(recipe, reference, config):
     from .search import A1_MINI_CATALOG, material_prior, native_motion_catalog, recoverable_seconds
 
@@ -354,9 +370,10 @@ def _proposal_prior(recipe, reference, config):
     return max(priors) if priors else None
 
 
-def next_trial(families, history, *, exclude=None, family_weights=None, relevance=None, family_gains=None):
-    tried = {key(r["recipe"]) for r in history}
-    counts, peak = Counter(), defaultdict(float)
+def next_trial(families, history, *, exclude=None, family_weights=None, relevance=None, family_gains=None,
+               pending=()):
+    tried = {key(r["recipe"]) for r in chain(history, pending)}
+    counts, peak = Counter(r["family"] for r in pending), defaultdict(float)
     for r in history:
         if r.get("gcode_sha256") or "score" in r:
             counts[r["family"]] += 1
@@ -839,29 +856,19 @@ def run_search(
             _save_checkpoint(checkpoint, saved)
     publication_pending = bool(printable and saved.get("publication_pending"))
 
-    def slice_one(state, fresh=None, *, recovery=False):
+    def slice_one(state, fresh, *, recovery=False):
         if saved["used"] >= budget:
             raise ValueError("optimization budget exhausted")
-        saved["used"] += 1
-        if recovery:
-            saved["control_recovery_slices"] = saved.get("control_recovery_slices", 0) + 1
-        _save_checkpoint(checkpoint, saved)
-        fresh_attempted = False
 
-        def mark_fresh():
-            nonlocal fresh_attempted
-            fresh_attempted = True
-
-        try:
-            result = slicer.slice_bytes(state.data, plate, use_cache=fresh is None, gcode_dir=fresh,
-                                        before_fresh=mark_fresh)
-        except ERRORS:
-            saved["fresh_slices"] += int(fresh_attempted)
+        def charge_fresh():
+            saved["used"] += 1
+            saved["fresh_slices"] += 1
+            if recovery:
+                saved["control_recovery_slices"] = saved.get("control_recovery_slices", 0) + 1
             _save_checkpoint(checkpoint, saved)
-            raise
-        saved["fresh_slices"] += result.runs
-        _save_checkpoint(checkpoint, saved)
-        return result
+
+        return slicer.slice_bytes(state.data, plate, use_cache=False, gcode_dir=fresh,
+                                  before_fresh=charge_fresh)
 
     def record_yield(row, state, hashes, gcode_sha=None, *, native=False):
         matching = calibration.matching_setup(
@@ -995,6 +1002,17 @@ def run_search(
         print(f"  Control geometry rejected: {control_geometry['rejected']}", flush=True)
     else:
         control.update(geometry_feasible=True, geometry_checks=control_geometry)
+    path_skip, path_env = None, None
+    if experimental_paths:
+        try:
+            path_env = path_strategies.rewrite_envelope(project, plate, baseline.config, len(info["filaments"]))
+        except (*ERRORS, KeyError) as exc:
+            path_skip = str(exc)
+            print(f"  Skipping experimental toolpaths: {path_skip}.", flush=True)
+    can_try_paths = experimental_paths and path_skip is None
+    # Eligible rewrites can repair a parent whose native bridges regress.
+    bridge_control = None if can_try_paths else control
+
     eligible = project.editable_objects(plate)
     global_ok = (len(info["filaments"]) == 1 and len([p for p in info["plates"] if p["objects"]]) == 1
                  and eligible == set(next(p["objects"] for p in info["plates"] if p["plate"] == plate)))
@@ -1255,7 +1273,7 @@ def run_search(
                 if (replacement := {"allocation": adjusted}) not in families["mass-matched refinement"]:
                     families["mass-matched refinement"].append(replacement)
         if (_unsupported_flow(row, env, control) or _lost_component_evidence(control, row)
-                                    or (not experimental_paths and _bridge_start_regression(control, row))):
+                or _bridge_start_regression(bridge_control, row)):
             return
         parents.append(row)
         parents.sort(key=lambda r: -r["score"])
@@ -1308,9 +1326,6 @@ def run_search(
     failure_clusters = Counter((r["construction"], r["failure_feature"]) for r in history if "failure_feature" in r)
     pose_clusters = Counter((r["recipe"].get("pose"), r["failure_feature"]) for r in history if "failure_feature" in r)
     redirects = saved.setdefault("geometry_redirects", [])
-    # Experimental paths can repair a parent whose native bridges regress.
-    bridge_control = control if not experimental_paths else None
-
     def viable_parent(row):
         if (
             _unsupported_flow(row, env, control) or _lost_component_evidence(control, row)
@@ -1357,10 +1372,12 @@ def run_search(
                        for name, recipes in repair_families.items()
                        if name != "hole clearance" or feature.startswith(("opening", "HoleIntrusion"))}
             if chosen := ((not viable and next((it for it in orientation_coverage if key(it[1]) not in tried), None))
-                          or next_trial(options, eligible_trials(), exclude=lambda r: key(r) in tried)):
+                          or next_trial(options, eligible_trials(), exclude=lambda r: key(r) in tried,
+                                        pending=saved.get("pending_slices", ()))):
                 return chosen, dict(pose=pose, feature=feature, family=chosen[0], failure_count=count)
         if control_geometry.get("hole_intrusion") and not any(r["family"] == "hole clearance" for r in eligible_trials()):
-            return next_trial({"hole clearance": compensation}, eligible_trials()), None
+            return next_trial({"hole clearance": compensation}, eligible_trials(),
+                              pending=saved.get("pending_slices", ())), None
         return None, None
 
     def choose_proposal(tried):
@@ -1382,7 +1399,13 @@ def run_search(
             proposals[family] = recipe, {"construction_search": note}
 
         def excluded(recipe):
-            return key(recipe) in tried
+            if key(recipe) in tried:
+                return True
+            parent_sha = refinement_parents.get(("frontier refinement", key(recipe)))
+            reference = measured_rows.get(parent_sha) if parent_sha else control
+            return (not protected and recipe.keys() == {"settings"}
+                    and recipe["settings"].keys() <= uniform_settings
+                    and _absent_motion_feature(recipe, reference, baseline.config))
 
         refinement_parents.clear()
         weights = {family: (productive_families[family] + 1) / (count + 1)
@@ -1390,7 +1413,8 @@ def run_search(
 
         def select(options):
             return next_trial(options, eligible_trials(), exclude=excluded, family_weights=weights,
-                              relevance=relevance, family_gains=family_gains)
+                              relevance=relevance, family_gains=family_gains,
+                              pending=saved.get("pending_slices", ()))
 
         measured = [row for row in parents if row["sha256"] in measured_rows]
         pair = measured_gain_pair(measured, control, tried)
@@ -1695,7 +1719,7 @@ def run_search(
             geometry_signature = verification_signature(
                 state, plate, a, mesh_identity(state, plate, model_ids), row["deposition_sha256"])
             rewrite_context = None
-            if experimental_paths:
+            if can_try_paths:
                 rewrite_context = sorted(state.editable_objects(plate)), sorted(regions.existing_regions(state)[2])
             identity = digest(key([gcode_sha, final_sha, geometry_signature, row["recipe"].get("pose"),
                                    row["grams"], row.get("filament_g"), row.get("capacity_ratios"),
@@ -1739,16 +1763,6 @@ def run_search(
                    else rank_finalists(shortlist_rows, replay_saved, progress=True, bridge_control=bridge_control))
     _save_checkpoint(checkpoint, saved)
     order = [r for r, v in shortlisted if v["status"] in ("completed", "unavailable")]
-
-    path_skip, path_env = None, None
-    if experimental_paths:
-        try:
-            path_env = path_strategies.rewrite_envelope(project, plate, baseline.config, len(info["filaments"]))
-        except (*ERRORS, KeyError) as exc:
-            path_skip = str(exc)
-        if path_skip:
-            print(f"  Skipping experimental toolpaths: {path_skip}.", flush=True)
-    can_try_paths = experimental_paths and path_skip is None
 
     # A rewrite may improve a weak native bridge, so keep one support-free slice.
     if can_try_paths and control["feature_s"].get("Support", 0) > 0:
