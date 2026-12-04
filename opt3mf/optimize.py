@@ -539,7 +539,10 @@ def _evaluate_candidate(
             return reject(str(exc))
     if replay is not None and strong_capacity and not fast_context:
         if path.suffix == ".gz" and rotation is None and summary.get("capacity_roads_known") is True:
-            metrics.update(strong_capacity(cand_proj, summary=summary, replay_path=lambda: replay(path)))
+            cached_slice = (path.with_name(f"capacity-1-{_TOOLPATH_SUMMARY_VERSION}.json"),
+                            result.sha256, result.gcode_sha256)
+            metrics.update(strong_capacity(cand_proj, summary=summary, replay_path=lambda: replay(path),
+                                           cached_slice=cached_slice))
         else:
             metrics.update(strong_capacity(cand_proj, replay(path), *((rotation,) if rotation is not None else ())))
     if capacity_compare is not None and metrics.get("deposited_capacity_pct") is None:

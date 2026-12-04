@@ -921,7 +921,8 @@ def analyze(
     p_exit = (0.0, 0.0, 0.0)
 
     blocks: list[_Block] = []
-    optional_stop = False
+    optional_reach_sq = None
+    previous_motion_known = False
     committed_entry = -1.0
     refresh_at = REFRESH
     pending: list[list] = []
@@ -937,7 +938,8 @@ def analyze(
 
     @cython.locals(b=_Block, t=cython.double, t32=cython.double, move_t=cython.double,
                    threshold=cython.double, elapsed=cython.double)
-    def calculate_time(keep: int, additional: float = 0.0, target: int | None = None) -> None:
+    def calculate_time(keep: int, additional: float = 0.0, target: int | None = None,
+                       optional_drain: bool = False) -> None:
         nonlocal pending, previous_road, committed_entry, refresh_at
         if keep and len(blocks) < 2:
             if additional > 0:
@@ -1049,7 +1051,7 @@ def analyze(
                     peak_flow = res.flow[b.seg] * b.cr / speed if speed > 0 else math.inf
                     peaks = res.replay_flow_by_feature_tool
                     peaks[identity] = max(peaks.get(identity, 0.), peak_flow)
-                    if optional_stop:
+                    if optional_drain:
                         uncertain = res.uncertain_replay_flow
                         uncertain[identity] = max(uncertain.get(identity, 0), b.flow_bound)
                     if b.nseg == 1:
@@ -1088,7 +1090,28 @@ def analyze(
 
     @cython.locals(b=_Block)
     def push(b: _Block) -> None:
-        nonlocal previous_wall_layer
+        nonlocal previous_wall_layer, optional_reach_sq, previous_motion_known
+        if optional_reach_sq is not None:
+            known = (not conditional_depth and not raw.startswith(";")
+                     and cmd in ("G0", "G1", "G2", "G3")
+                     and (rel_e or "E" not in ambiguous)
+                     and not (ambiguous - {"E", "temp", "fan"})
+                     and all(wall_modes.values())
+                     and max_possible_feedrate == modal_feedrate
+                     and max_possible_min_extruding == min_extruding)
+            common_junction = known and previous_motion_known and blocks
+            cap_sq = b.max_entry * b.max_entry
+            if common_junction and optional_reach_sq >= cap_sq:
+                # Even a path starting from rest reaches the same junction cap here.
+                optional_reach_sq = None
+            else:
+                if b.seg >= 0 and b.mtype == EXTRUDE:
+                    identity = res.feat[b.seg], b.tool
+                    uncertain = res.uncertain_replay_flow
+                    uncertain[identity] = max(uncertain.get(identity, 0), b.flow_bound)
+                entry_sq = min(optional_reach_sq, cap_sq) if common_junction else 0.0
+                optional_reach_sq = entry_sq + 2 * b.accel * b.dist if known and b.accel > 0 else 0.0
+            previous_motion_known = known
         if b.volume_per_mm > 0 and b.layer > 1 and res.roles[b.role] == "Inner wall":
             beads = res.wall_beads
             beads["paths"] += int(previous_wall_layer != b.layer)
@@ -1575,6 +1598,9 @@ def analyze(
         c1 = cmd[:1]
         if conditional_depth or ambiguous or cmd == "M622":
             if cmd == "M622":
+                if not conditional_depth:
+                    # Settle the shared prefix before any optional moves enter the queue.
+                    calculate_time(1)
                 conditional_states.append((modal_state(), ambiguous.copy(), z_offsets,
                                            max_possible_min_extruding, max_possible_feedrate))
             elif cmd == "M623" and conditional_states:
@@ -1821,12 +1847,13 @@ def analyze(
                         raise ReplayError(f"negative wait at G-code line {line_number + 1}")
                     secs += duration * (0.001 if tok[0] == "P" else 1.0)
             if found or cmd == "M400":
-                if cmd == "M400" and conditional_depth and blocks:
-                    # Skipping the wait can carry speed across the drain.
-                    optional_stop = True
-                calculate_time(0)
+                optional_drain = bool(conditional_depth and blocks)
+                calculate_time(0, optional_drain=optional_drain)
+                if optional_drain:
+                    optional_reach_sq = 0.0
+                    previous_motion_known = False
                 if not conditional_depth:
-                    optional_stop = False
+                    optional_reach_sq = None
                 if found:
                     calculate_time(0, secs, None)
                 if path_trace is not None:
