@@ -244,7 +244,8 @@ def single_capacity(project, input_sha, plate, result, replay, *, report_bending
 
     def score_capacity(state, gcode=None, rotation=None, *, summary=None, replay_path=None):
         hit = None
-        if summary is not None:
+        # Later plates need replayed roads to validate the bed before resolving the grid offset.
+        if summary is not None and plate == 1:
             try:
                 offset = (*plate_offset(state, plate, SimpleNamespace(config=summary["diagnostics"]["config"])), 0)
                 hit = sections.get((summary["deposition_digest"], tuple(map(tuple, rotation or IDENTITY)), offset))
@@ -252,8 +253,8 @@ def single_capacity(project, input_sha, plate, result, replay, *, report_bending
                 hit = None
             if hit is not None:
                 count_event("summary_section_hits")
-            else:
-                gcode = replay_path()
+        if hit is None and gcode is None:
+            gcode = replay_path()
         values, compliance = measure_sections(state, gcode, rotation) if hit is None else hit
         ratios = capacity_ratios(oid, reference, values, floor=None)
         weakest = min(ratios[i] for i in measured) if all(ratios[i] is not None for i in measured) else None
