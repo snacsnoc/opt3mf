@@ -26,4 +26,4 @@ cdef class _Grid:
     cpdef bint within(self, double px, double py, double r) except *
 
     @cython.locals(size=double, half_width=double, radius=double)
-    cpdef bint occupied(self, double px, double py) except *
+    cpdef bint occupied(self, double px, double py, double overlap=*) except *

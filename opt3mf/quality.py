@@ -4,9 +4,12 @@ import hashlib
 import json
 import math
 from array import array
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from functools import lru_cache
+from itertools import accumulate
 
-from .gcode import _first, extrusion_width
+from .gcode import PART_ROLES, _first, extrusion_width
 from .runtime import count, run_stats
 
 try:
@@ -160,14 +163,14 @@ class _Grid:
                         return True
         return False
 
-    def occupied(self, px: float, py: float) -> bool:
+    def occupied(self, px: float, py: float, overlap: float = 0.0) -> bool:
         size = CELL
-        a, radius = self.a, self.radius
+        a, radius = self.a, self.radius + overlap
         for cx in range(_cell_index((px - radius) / size), _cell_index((px + radius) / size) + 1):
             for cy in range(_cell_index((py - radius) / size), _cell_index((py + radius) / size) + 1):
                 for i in self.cells.get((cx, cy), ()):
                     half_width = (a.width[i] if self.widths is None else self.widths[i]) / 2
-                    if half_width > 0 and _point_segment(px, py, a.x0[i], a.y0[i], a.x1[i], a.y1[i]) <= half_width:
+                    if half_width > 0 and _point_segment(px, py, a.x0[i], a.y0[i], a.x1[i], a.y1[i]) <= half_width + overlap:
                         return True
         return False
 
@@ -180,6 +183,88 @@ def _road_samples(a, i):
         return 0.0, 0, ()
     n = max(1, math.ceil(length / SAMPLE))
     return length, n, ((x0 + dx * (s + 0.5) / n, y0 + dy * (s + 0.5) / n) for s in range(n))
+
+
+def solid_backing(a):
+    """Longest unbacked run in ordinary solid roads and in anchored bridges, in mm."""
+    solid = set(SOLID)
+    part, supports, targets = defaultdict(list), defaultdict(list), defaultdict(list)
+    gap = max(0.0, _first(a.config, "support_top_z_distance"))
+    for i, feature in enumerate(a.feat):
+        role = a.features[feature]
+        if a.volume[i] <= 0 or abs(a.z0[i] - a.z1[i]) > 0.002:
+            continue
+        z = round(a.z1[i], 3)
+        if role.startswith("Support"):
+            supports[z].append(i)
+        elif role in PART_ROLES or role in solid or role == "Brim":
+            part[z].append(i)
+            if role in solid:
+                targets[z].append(i)
+
+    zs, support_zs = sorted(part), sorted(supports)
+
+    @lru_cache(maxsize=8)
+    def lower_grid(bottom):
+        # Support can end short of the underside by the configured air gap.
+        grid = _Grid(a, [], deposited=True)
+        for heights, roads, allowance in ((zs, part, 0.0), (support_zs, supports, gap)):
+            start = bisect_left(heights, bottom - allowance - 0.002)
+            end = bisect_right(heights, bottom + 0.002)
+            for z in heights[start:end]:
+                for i in roads[z]:
+                    grid.add(i)
+        return grid
+
+    longest = [0.0, 0.0]
+    for z, layer in targets.items():
+        lateral = _Grid(a, [], deposited=True)
+        j = 0
+        while j < len(layer):
+            start = j
+            i = layer[start]
+            bottom = round(z - a.height[i], 3)
+            j += 1
+            while j < len(layer):
+                k, prev = layer[j], layer[j - 1]
+                if (k != prev + 1 or a.feat[k] != a.feat[i] or abs(a.height[k] - a.height[i]) > 0.002
+                        or math.hypot(a.x1[prev] - a.x0[k], a.y1[prev] - a.y0[k]) > 0.001):
+                    break
+                j += 1
+            run = layer[start:j]
+            lower = lower_grid(bottom)
+
+            def backed(k, x, y):
+                width = extrusion_width(a, k)
+                return lower.occupied(x, y, width / 4) or lateral.occupied(x, y, width * 0.45)
+
+            last = run[-1]
+            span = worst = 0
+            bridge = False
+            if bottom > 0.002:
+                bridge = (a.features[a.feat[i]] == "Bridge" and backed(i, a.x0[i], a.y0[i])
+                          and backed(last, a.x1[last], a.y1[last]))
+                ends = list(accumulate(math.hypot(a.x1[k] - a.x0[k], a.y1[k] - a.y0[k]) for k in run))
+                if ends[-1] <= 0:
+                    continue
+                samples = max(1, math.ceil(ends[-1] / 0.25 - 1e-9))
+                step = ends[-1] / samples
+                for s in range(samples):
+                    mid = (s + 0.5) * step
+                    piece = bisect_left(ends, mid)
+                    k = run[piece]
+                    lo = ends[piece - 1] if piece else 0.0
+                    t = (mid - lo) / (ends[piece] - lo)
+                    x = a.x0[k] + t * (a.x1[k] - a.x0[k])
+                    y = a.y0[k] + t * (a.y1[k] - a.y0[k])
+                    span = 0 if backed(k, x, y) else span + 1
+                    worst = max(worst, span)
+                longest[bridge] = max(longest[bridge], worst * step)
+            # A road can back its neighbors only after its own backing is established.
+            if bridge or not worst:
+                for k in run:
+                    lateral.add(k)
+    return tuple(longest)
 
 
 class BottomShell:

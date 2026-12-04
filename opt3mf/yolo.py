@@ -727,6 +727,13 @@ def _bridge_start_regression(control, candidate):
     return f"unsupported bridge starts increased from {counts[0]} to {counts[1]}" if counts[1] > counts[0] else None
 
 
+def _solid_backing_regression(control, candidate, tolerance):
+    for label, before, after in zip(("solid", "anchored bridge"), control, candidate):
+        if after > before + tolerance:
+            return f"unsupported {label} run increased from {before:.2f} to {after:.2f} mm"
+    return None
+
+
 def _printable_rank(row):
     return row["score"], row.get("thermal_tie_gain_C", 0), -round(row["grams"], 5)
 
@@ -2098,6 +2105,19 @@ def run_search(
 
     best_editable, retained = None, printable is not None
     path_rows = [printable[0]] if retained else []
+    stock_backing = None
+    stock_backing_key = control["deposition_sha256"], _first(baseline.config, "support_top_z_distance")
+
+    @timed("solid_backing_s")
+    def backing_issue(analysis, row):
+        nonlocal stock_backing
+        key = row["deposition_sha256"], _first(analysis.config, "support_top_z_distance")
+        if key == stock_backing_key:
+            return None
+        if stock_backing is None:
+            stock_backing = quality.solid_backing(baseline)
+        return _solid_backing_regression(stock_backing, quality.solid_backing(analysis),
+                                         max(0.5, _first(baseline.config, "nozzle_diameter")))
 
     @timed("publication_decision_s")
     def consider(candidate, data, analysis, material, state, verified, seconds, *,
@@ -2106,7 +2126,8 @@ def run_search(
         native_control = candidate["sha256"] == control["sha256"] and not edited and variant_trial is None
         if not native_control:
             if reason := (_unsupported_flow(candidate, env, control) or _lost_component_evidence(control, candidate)
-                          or (bridge_issue if variant_trial is None else _bridge_start_regression(control, candidate))):
+                          or (bridge_issue if variant_trial is None else
+                              _bridge_start_regression(control, candidate) or backing_issue(analysis, candidate))):
                 return reason
         incumbent = printable[0] if printable else None
         if incumbent is not None and _printable_rank(incumbent) >= _printable_rank(candidate):
@@ -2159,7 +2180,8 @@ def run_search(
         failed = True
         try:
             state, verified, a, trace, row, parent_replay = publishable(row)
-            native_bridge_issue = _bridge_start_regression(control, row) if proposal is not control else None
+            native_bridge_issue = ((_bridge_start_regression(control, row) or backing_issue(a, row))
+                                   if proposal is not control else None)
             if (not native_bridge_issue and not _lost_component_evidence(control, row)
                     and (best_editable is None or row["score"] > best_editable[0]["score"])):
                 best_editable = (row, state, verified)
@@ -2180,7 +2202,7 @@ def run_search(
                 cand = dict(cand, motion=mot, variant_sha256=digest(data))
                 record_yield(cand, state, {state.sha256}, cand["variant_sha256"], native=not is_edited)
                 cand.update(objective_rank(control, cand))
-                b_issue = _bridge_start_regression(control, cand) if is_edited else native_bridge_issue
+                b_issue = native_bridge_issue or (_bridge_start_regression(control, cand) if is_edited else None)
                 return cand, b_issue, consider(cand, data, a, verified, state, verified, secs,
                                                edited=is_edited, bridge_issue=b_issue)
 
