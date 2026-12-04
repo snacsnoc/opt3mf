@@ -22,6 +22,7 @@ A1_MINI_CATALOG = [
     {"key": "overhang_4_4_speed", "feature": "Overhang wall", "scope": "object", "values": ["10", "20", "30"]},
     {"key": "outer_wall_speed", "feature": "Outer wall", "scope": "object", "values": ["60", "100", "150", "200", "250"]},
     {"key": "top_surface_speed", "feature": "Top surface", "scope": "object", "values": ["60", "100", "150", "250"]},
+    {"key": "internal_solid_infill_pattern", "feature": "Internal solid infill", "scope": "object", "values": ["zig-zag"], "requires_preset": True},
     {"key": "internal_solid_infill_speed", "feature": "Internal solid infill", "scope": "object", "values": ["200", "250", "300"]},
     {"key": "sparse_infill_speed", "feature": "Sparse infill", "scope": "object", "values": ["200", "270", "350"]},
     {"key": "inner_wall_speed", "feature": "Inner wall", "scope": "object", "values": ["200", "250", "300", "350"]},
