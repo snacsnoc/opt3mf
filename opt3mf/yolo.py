@@ -1951,9 +1951,9 @@ def run_search(
             raise
         return state, verified, a, trace, {**row, **fresh, "fresh_rescored": True, "geometry_checks": evidence}, parent_replay
 
+    regional_strategies = (*path_strategies.REGIONAL_STRATEGIES, path_strategies.HOLE_INFILL)
     custom_trials = [dict(strategy=name, status="skipped", reason=path_skip)
-                     for name in path_strategies.REGIONAL_STRATEGIES
-                     if path_skip]
+                     for name in regional_strategies if path_skip]
     attempted_parents, attempted_paths = defaultdict(dict), set()
 
     def variant_proposals(state, parent, base, paths, groups):
@@ -1975,11 +1975,11 @@ def run_search(
             return None, [], rotation, transform_offset
 
         try:
-            yield from path_strategies.placement_proposals(state, plate, base, paths, groups, path_env, stress)
+            yield from path_strategies.placement_proposals(state, plate, base, paths, groups, path_env, stress, hole_infill=True)
         except ValueError as exc:
             custom_trials.extend(dict(strategy=name, status="skipped", parent_sha256=state.sha256,
                                       reason=f"placement attribution unavailable: {exc}")
-                                 for name in path_strategies.REGIONAL_STRATEGIES)
+                                 for name in regional_strategies)
 
     def variants(state, verified, parent, base_bytes, parent_replay):
         from dataclasses import replace

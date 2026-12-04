@@ -28,7 +28,7 @@ def experimental_proposals(groups, space, field, stress_voxels, transform):
     ), strict=True))
 
 
-def placement_proposals(state, plate, base, paths, groups, env, stress):
+def placement_proposals(state, plate, base, paths, groups, env, stress, *, hole_infill=False):
     from collections import defaultdict
     from . import deposition, geometry, regions
     from .geometry_checks import plate_offset
@@ -67,6 +67,69 @@ def placement_proposals(state, plate, base, paths, groups, env, stress):
         space = deposition.PrintSpace(mesh, offset, base, paths, env)
         for name, propose in experimental_proposals(local_groups, space, local_field, voxels, transform):
             yield oid, space, name, propose
+
+        if hole_infill:
+            yield oid, space, HOLE_INFILL, lambda g=local_groups, s=space: hole_flanks(g, s)
+
+
+HOLE_INFILL = "hole flank infill"
+
+
+def hole_flanks(groups, space):
+    """Move filament along backed sparse roads beside an opening, keeping each strand continuous."""
+    from .geometry import _inside_ring
+
+    @cache
+    def holes(z):
+        rings = space.sections(z)
+        dx, dy = space.offset
+        return [[(x - dx, y - dy) for x, y in ring] for ring in rings
+                if sum(_inside_ring(ring[0], other) for other in rings if other is not ring) % 2]
+
+    roads = [m for group in groups for m in group if m.feature == "Sparse infill"]
+
+    def lane(m):
+        return m.tool, tuple(sorted((m.start[:2], m.end[:2])))
+
+    tops = {(lane(m), round(m.end[2], 6)) for m in roads}
+    bottoms = {(lane(m), round(m.end[2] - m.height, 6)) for m in roads}
+    regions = []
+    for m in roads:
+        key, z = lane(m), m.end[2]
+        if (key, round(z - m.height, 6)) not in tops or (key, round(z, 6)) not in bottoms:
+            continue
+        x, y = m.start[:2]
+        dx, dy = m.end[0] - x, m.end[1] - y
+        length = math.hypot(dx, dy)
+        ux, uy = dx / length, dy / length
+        intervals = []
+        for ring in holes(round(z - m.height / 2, 7)):
+            rel = [(px - x, py - y) for px, py in ring]
+            across = [px * uy - py * ux for px, py in rel]
+            gap = max(min(across), -max(across))
+            if not m.width / 2 < gap <= max(across) - min(across):
+                continue
+            along = [px * ux + py * uy for px, py in rel]
+            lo, hi = min(along), max(along)
+            if 0 < lo < hi < length:
+                intervals.append((gap, lo, hi))
+        if not intervals:
+            continue
+        _, lo, hi = min(intervals)
+        # Thicken the portion alongside the hole, paid for by the rest of this road.
+        weights = (0.95, 1.10, 0.95)
+        spans = (lo, hi - lo, length - hi)
+        dose = (m.end[3] - m.start[3]) / sum(d * w for d, w in zip(spans, weights))
+        area, flow = _tool_flow(space.source.config, m.tool)
+        if min(area, flow) <= 0:
+            raise ValueError("unresolved hole flank flow envelope")
+        ends = ((x + ux * lo, y + uy * lo, z), (x + ux * hi, y + uy * hi, z), m.end[:3])
+        strokes = tuple(Stroke(end, d * dose * w, min(m.feed, 0.999 * flow / (area * dose * w)), m.height)
+                        for end, d, w in zip(ends, spans, weights))
+        regions.append(Region((m,), strokes))
+    if not regions:
+        raise ValueError("no stacked sparse roads flank a mesh opening")
+    return Variant(HOLE_INFILL, tuple(regions), {})
 
 
 def _native(m, *, scale=1.0, speed=None, z=None, height=None):
