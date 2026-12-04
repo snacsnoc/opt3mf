@@ -196,6 +196,8 @@ def seeds(control, env, rotations, can_change_global, *, protected_regions=False
              "support_style", "support_base_pattern_spacing", "support_interface_top_layers",
              "support_interface_spacing", "support_speed", "support_interface_speed"}
     extra |= FEATURE_MOTION_KEYS
+    if control.get("solid_infill_mm3") != 0:
+        extra.add("internal_solid_infill_pattern")
     relative = {k["key"]: k["values"] for k in native_motion_catalog(A1_MINI_CATALOG, cfg, set(), env["speed"])}
     for knob in A1_MINI_CATALOG:
         k = knob["key"]
@@ -1064,7 +1066,8 @@ def run_search(
     probe_family = "bridge speed"
     families = defaultdict(list)
     if eligible and not locked:
-        for family, recipe in seeds({"config": baseline.config, "motion": baseline.feature_motion, "resolution_s": result.tolerance_s},
+        for family, recipe in seeds({"config": baseline.config, "motion": baseline.feature_motion, "resolution_s": result.tolerance_s,
+                                     "solid_infill_mm3": baseline.extrusion_volume("Internal solid infill")},
                                     env, rotations, global_ok, protected_regions=bool(protected)):
             families[family].append(recipe)
         if global_ok and not protected:
