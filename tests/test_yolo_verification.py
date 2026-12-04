@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from opt3mf import cli, slicer, yolo
+from opt3mf import cli, quality, slicer, yolo
 from opt3mf.geometry_checks import HoleIntrusion, check_geometry, section_integrity
 from opt3mf.section_scoring import rank, section_proxies
 from tests.placement_fixture import box_triangles
@@ -54,6 +54,33 @@ def _attach_geometry_meta(a):
 
 
 class TestYoloVerification(unittest.TestCase):
+    def test_solid_backing_is_independent_of_segmentation(self):
+        for count in (1, 10, 40, 100, 200):
+            with self.subTest(count=count):
+                segments = [(10 * i / count, 0, 10 * (i + 1) / count, 0) for i in range(count)]
+                a = roads([(0, 0, .25, 0), *segments])
+                a.z0 = a.z1 = [.2] + [.4] * count
+                a.config = {}
+                self.assertEqual(quality.solid_backing(a), (9.25, 0.0))
+
+    def test_solid_floor_loses_bridge_backing(self):
+        # The capped wave cube kept its upper floor after omitting the bridge
+        # one layer above the support interface.
+        def floor(with_bridge):
+            a = roads([(0, y, 20, y) for y in (0, 0, .36, .72)])
+            a.features = ["Support interface", "Bridge", "Internal solid infill"]
+            a.feat = [0, 1, 2, 2]
+            a.z0 = a.z1 = [.20, .50, .70, .70]
+            a.config = {"support_top_z_distance": ".10"}
+            if not with_bridge:
+                a.volume[1] = 0
+            return quality.solid_backing(a)
+
+        stock, capped = floor(True), floor(False)
+        self.assertEqual(stock, (0.0, 0.0))
+        self.assertGreater(capped[0], 19)
+        self.assertIn("unsupported solid run", yolo._solid_backing_regression(stock, capped, .5))
+
     def test_overlapping_3mf_components_keep_real_openings(self):
         if find_spec("pyclipper") is None:
             self.skipTest("requires pyclipper")
