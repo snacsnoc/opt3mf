@@ -201,7 +201,7 @@ def measure_body_sections(gcode, cases, rotation, offset, *, components=None, se
 
 def single_capacity(project, input_sha, plate, result, replay, *, report_bending=False):
     from types import SimpleNamespace
-    from .runtime import count as count_event, placement_offset
+    from .runtime import count as count_event, key, placement_offset, read_json_cache, write_json_cache
 
     try:
         placed = placements(project, plate)
@@ -213,7 +213,14 @@ def single_capacity(project, input_sha, plate, result, replay, *, report_bending
     cases, source, _ = prepare_body_loads(project.path.with_suffix(".loads.json"), input_sha, oid, mesh)
     bending = report_bending and source == "declared" and all(c["kind"] == "bending" for c in cases)
 
-    def measure_sections(state, gcode, rotation=None):
+    def valid_series(series):
+        try:
+            return (isinstance(series, list) and len(series) == len(cases)
+                    and all(v is None or (type(v) in (int, float) and math.isfinite(v)) for v in series))
+        except OverflowError:
+            return False
+
+    def measure_sections(state, gcode, rotation=None, *, cache_path=None, cache_key=None):
         if _extrusion_issue(gcode, PART):
             return [None] * len(cases), None
         try:
@@ -231,7 +238,10 @@ def single_capacity(project, input_sha, plate, result, replay, *, report_bending
             except ValueError:
                 return [None] * len(cases), None
             sections[sig] = values, compliance
-        return sections[sig]
+        values, compliance = sections[sig]
+        if cache_path is not None and valid_series(values) and (compliance is None or valid_series(compliance)):
+            write_json_cache(cache_path, {"key": cache_key, "sections": sections[sig]}, allow_nan=False)
+        return values, compliance
 
     reference, base_compliance = measure_sections(project, replay(result.gcode_path))
     stiffness_available = bool(base_compliance and all(_pos_finite(v) for v in base_compliance))
@@ -242,8 +252,27 @@ def single_capacity(project, input_sha, plate, result, replay, *, report_bending
     if stiffness_available:
         evidence["baseline_bending_compliance"] = base_compliance
 
-    def score_capacity(state, gcode=None, rotation=None, *, summary=None, replay_path=None):
+    load_key = key([cases, bending])
+
+    def score_capacity(state, gcode=None, rotation=None, *, summary=None, replay_path=None, cached_slice=None):
         hit = None
+        cache_path = cache_key = None
+        if plate > 1 and cached_slice is not None and rotation is None:
+            path, project_sha, gcode_sha = cached_slice
+            if project_sha == state.sha256 and gcode_sha:
+                cache_path = path
+                cache_key = key([plate, project_sha, gcode_sha, load_key])
+
+                def read_sections(record):
+                    if record["key"] != cache_key:
+                        return None
+                    values, compliance = record["sections"]
+
+                    if valid_series(values) and (valid_series(compliance) if bending else compliance is None):
+                        return values, compliance
+                    return None
+
+                hit = read_json_cache(cache_path, read_sections, hit_event="persisted_section_hits")
         # Later plates need replayed roads to validate the bed before resolving the grid offset.
         if summary is not None and plate == 1:
             try:
@@ -255,7 +284,8 @@ def single_capacity(project, input_sha, plate, result, replay, *, report_bending
                 count_event("summary_section_hits")
         if hit is None and gcode is None:
             gcode = replay_path()
-        values, compliance = measure_sections(state, gcode, rotation) if hit is None else hit
+        values, compliance = (measure_sections(state, gcode, rotation, cache_path=cache_path, cache_key=cache_key)
+                              if hit is None else hit)
         ratios = capacity_ratios(oid, reference, values, floor=None)
         weakest = min(ratios[i] for i in measured) if all(ratios[i] is not None for i in measured) else None
         capacity_pct = None if weakest is None else 100 * weakest
