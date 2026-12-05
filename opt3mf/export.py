@@ -32,6 +32,42 @@ def _owns_report(report, artifact):
         return False
 
 
+def _pending_receipt(destination):
+    return destination.with_name(f".{destination.name}.opt3mf.pending")
+
+
+def _check_destination(destination, owns):
+    if destination.is_symlink():
+        return False, None
+    if not destination.exists():
+        return True, None
+    if not destination.is_file():
+        return False, None
+    sha = _file_hash(destination)
+    try:
+        known = _pending_receipt(destination).read_text().splitlines()
+    except FileNotFoundError:
+        known = ()
+    return sha in known or owns(sha), sha
+
+
+def check_output_companions(companions, reports=()):
+    prior_hashes = {}
+
+    def check(destination, owns, kind):
+        allowed, sha = _check_destination(destination, owns)
+        if not allowed:
+            raise ValueError(f"refusing to replace unrelated {kind} {destination}")
+        if sha is not None:
+            prior_hashes[destination] = sha
+
+    for companion, report in companions:
+        check(companion, lambda sha: _owns_companion(companion, report, sha), "companion")
+    for report, artifact in reports:
+        check(report, lambda _: _owns_report(report, artifact), "provenance")
+    return prior_hashes
+
+
 def publish_files(files: list[tuple[Path, Path]], obsolete=(), *, companions=(), reports=()) -> None:
     with ExitStack() as stack:
         destinations = [dst for _, dst in files] + [dst for dst, _, _ in obsolete]
@@ -40,30 +76,8 @@ def publish_files(files: list[tuple[Path, Path]], obsolete=(), *, companions=(),
             lock = stack.enter_context(path.open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
 
-        pending = {dst: path.with_suffix(".pending") for dst, path in locks.items()}
-        prior_hashes = {}
-
-        def check(destination, owns):
-            if not destination.exists() and not destination.is_symlink():
-                return True
-            if not destination.is_file() or destination.is_symlink():
-                return False
-            sha = _file_hash(destination)
-            try:
-                known = pending[destination].read_text().splitlines()
-            except FileNotFoundError:
-                known = ()
-            if sha in known or owns(sha):
-                prior_hashes[destination] = sha
-                return True
-            return False
-
-        for destination, sidecar in companions:
-            if not check(destination, lambda sha: _owns_companion(destination, sidecar, sha)):
-                raise ValueError(f"refusing to replace unrelated companion {destination}")
-        for report, artifact in reports:
-            if not check(report, lambda _: _owns_report(report, artifact)):
-                raise ValueError(f"refusing to replace unrelated provenance {report}")
+        pending = {dst: _pending_receipt(dst) for dst in locks}
+        prior_hashes = check_output_companions(companions, reports)
 
         backups = {}
         for staged, destination in files:
@@ -80,9 +94,11 @@ def publish_files(files: list[tuple[Path, Path]], obsolete=(), *, companions=(),
             destination, _, backup = claims[0]
             if not destination.is_file() or destination.is_symlink():
                 continue
-            if check(destination, lambda sha: any(
+            allowed, sha = _check_destination(destination, lambda sha: any(
                 _owns_companion(destination, sidecar, sha) for _, sidecar, _ in claims
-            )):
+            ))
+            if allowed and sha is not None:
+                prior_hashes[destination] = sha
                 os.link(destination, backup)
                 backups[destination] = backup
                 owned.append(destination)
