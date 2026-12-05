@@ -3,7 +3,7 @@ import io
 import math
 from copy import copy
 
-from .runtime import cpu_pool
+from .runtime import count, cpu_pool, run_stats
 from . import geometry
 from .gcode import ARC_CHORD_MM, Analysis, _tool_setting, deposition_digest, extrusion_width, road_z
 from .geometry_checks import mesh_identity, plate_offset
@@ -58,6 +58,16 @@ def placement_labels(project, plate, ids):
 def split_roads(gcode, boxes, offset, labels=None, *, relevant=PART | SUPPORT):
     if issue := _extrusion_issue(gcode, relevant):
         raise ValueError(issue)
+    stats = run_stats.get()
+    ownership = (tuple(sorted(boxes.items())), tuple(offset[:2]), tuple(sorted((labels or {}).items())))
+    if stats is not None and (previous := stats.get("road_ownership")) is not None:
+        source, identity, roles, groups = previous
+        if source is gcode and ownership == identity and relevant <= roles:
+            count("road_ownership_hits")
+            if relevant == roles:
+                return groups
+            ids = {i for i, role in enumerate(gcode.features) if role in relevant}
+            return {oid: [i for i in roads if gcode.feat[i] in ids] for oid, roads in groups.items()}
     try:
         require_separation(boxes)
         overlapping = False
@@ -104,6 +114,8 @@ def split_roads(gcode, boxes, offset, labels=None, *, relevant=PART | SUPPORT):
         if not (left - radius <= x <= u <= right + radius and front - radius <= y <= v <= back + radius):
             raise ValueError(f"deposited road {i} leaves the footprint of placement {owners[0]}")
         groups[owners[0]].append(i)
+    if stats is not None:
+        stats["road_ownership"] = gcode, ownership, relevant, groups
     return groups
 
 
@@ -335,7 +347,9 @@ def comparison(project, input_sha, plate, baseline, depth, *, quality_only=False
     model_ids = {}
     baseline_geometry = (mesh_identity(project, plate, model_ids)
                          if hasattr(project, "sha256") and hasattr(project, "info") else None)
-    sections_by_geom, quality_by_replay, stock_cls, shell_defects, stock_shells = {}, {}, {}, {}, {}
+    sections_by_geom, shell_defects, stock_shells = {}, {}, {}
+    quality_by_replay = stock.setdefault("quality_by_replay", {})
+    stock_cls = stock.setdefault("quality_classification", {})
 
     # Keep one set of views across comparators that share this mesh and baseline.
     recent = stock.setdefault("road_views", {})
@@ -394,6 +408,8 @@ def comparison(project, input_sha, plate, baseline, depth, *, quality_only=False
                 signatures[oid] = deposition_digest(view), hashlib.sha256(view.width).digest()
             sig = (oid, *signatures[oid], pose, shift)
             rkey = sig, hashlib.sha256(view.time).digest()
+            if stock is not None and not quality_only and oid in stock.get("sections", {}):
+                sections_by_geom[sig] = stock["sections"][oid]
             need_sections = sig not in sections_by_geom and not (quality_only or defer_sections)
             need_quality = rkey not in quality_by_replay and sig not in stock_cls
             future = (pool.submit(_placement_measurement, view, cases.get(oid, ()), pose, shift,
@@ -408,19 +424,14 @@ def comparison(project, input_sha, plate, baseline, depth, *, quality_only=False
                 if measured is not None:
                     quality_by_replay[rkey] = measured
                     stock_cls[sig] = measured, cls
-                    if stock is not None and gcode is baseline and state is project:
-                        stock.setdefault("quality", {})[oid] = measured, cls
             if sig not in sections_by_geom and not defer_sections:
                 sections_by_geom[sig] = () if quality_only else section_proxies(view, cases[oid], pose, shift)
             sections = sections_by_geom.get(sig)
+            if stock is not None and not quality_only:
+                stock.setdefault("sections", {})[oid] = sections
             if rkey not in quality_by_replay:
                 if sig in stock_cls:
                     quality_by_replay[rkey] = retime_quality(*stock_cls[sig], view.time)
-                elif gcode is baseline and state is project:
-                    measured = stock.setdefault("quality", {}) if stock is not None else {}
-                    if oid not in measured:
-                        measured[oid] = (measure(view, shell_depth_mm=depth, classification=(cls := {})), cls)
-                    quality_by_replay[rkey], stock_cls[sig] = measured[oid][0], measured[oid]
                 else:
                     cls = {}
                     measured = measure(view, shell_depth_mm=depth, classification=cls)

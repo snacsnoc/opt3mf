@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import fcntl, gzip, hashlib, io, json, logging, math, os, plistlib, re, shutil, subprocess, tempfile, time, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from threading import Event, Lock
+from threading import Condition, Event
 
 from .project import _copy_member, primary_model_path
 from .runtime import run_stats, timed, write_json_atomic
@@ -296,8 +296,9 @@ def cache_folder_name(data: bytes, plate: int, version: str, *, sha: str | None 
 class SliceProcesses:
     """Track active worker slicers so an interrupted search can stop them."""
 
-    def __init__(self):
-        self.lock, self.active, self.stopped, self.peak = Lock(), set(), Event(), 0
+    def __init__(self, max_slicers):
+        self.lock, self.active, self.stopped, self.peak = Condition(), set(), Event(), 0
+        self.max_slicers = max_slicers
 
     def acquire_cache(self, stream):
         while not self.stopped.is_set():
@@ -310,9 +311,12 @@ class SliceProcesses:
 
     def start(self, command, **kwargs):
         with self.lock:
+            with timed("slicer_slot_wait_s"):
+                self.lock.wait_for(lambda: self.stopped.is_set() or len(self.active) < self.max_slicers)
             if self.stopped.is_set():
                 raise RuntimeError("parallel search stopped")
-            process = subprocess.Popen(command, **kwargs)
+            with timed("slicer_launch_s"):
+                process = subprocess.Popen(command, **kwargs)
             self.active.add(process)
             self.peak = max(self.peak, len(self.active))
             return process
@@ -320,18 +324,21 @@ class SliceProcesses:
     def finished(self, process):
         with self.lock:
             self.active.discard(process)
+            self.lock.notify()
 
     def stop(self):
         with self.lock:
             self.stopped.set()
+            self.lock.notify_all()
             for process in self.active:
                 process.kill()
 
 
 @contextmanager
 def parallel_slices(workers):
-    processes = SliceProcesses()
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    # Leave worker slots for replay while Studio is still slicing.
+    processes = SliceProcesses(min(workers, 4))
+    with ThreadPoolExecutor(max_workers=workers + processes.max_slicers) as pool:
         try:
             yield pool, processes
         except BaseException:
@@ -392,12 +399,13 @@ def _run_cli(data: bytes, plate: int, timeout: float) -> tuple[Path, dict, str, 
         src, data_dir = work / "input.3mf", work / "settings"
         src.write_bytes(_with_application_tag(data) or data)
         data_dir.mkdir()
-        t0, processes = time.monotonic(), slice_processes.get()
-        with timed("slicer_launch_s"):
+        processes = slice_processes.get()
+        with (nullcontext() if processes else timed("slicer_launch_s")):
             popen = (processes.start if processes else subprocess.Popen)(
                 [str(app.resolve()), "--datadir", str(data_dir), "--slice", str(plate), "--outputdir", str(work), str(src)],
                 cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
+        t0 = time.monotonic()
         try:
             metrics = ("slicer_subprocess_s",) + (() if (run_stats.get() or {}).get("in_export") else ("search_slicer_subprocess_s",))
             with timed(*metrics):
@@ -518,7 +526,7 @@ def slice_bytes(data: bytes, plate: int, *, use_cache: bool = True, repeats: int
             work, result, log, wall = run_fresh()
             try:
                 result_bytes, gcode, content = (work / "result.json").read_bytes(), work / f"plate_{plate}.gcode", hashlib.sha256()
-                with open(gcode, "rb") as fi, gzip.open(work / f"plate_{plate}.gcode.gz", "wb", compresslevel=6) as fo:
+                with open(gcode, "rb") as fi, gzip.open(work / f"plate_{plate}.gcode.gz", "wb", compresslevel=1) as fo:
                     while chunk := fi.read(1024 * 1024):
                         content.update(chunk)
                         fo.write(chunk)

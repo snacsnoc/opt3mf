@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import gzip
 import hashlib
 import io
 import itertools
 import json
 import math
+import pickle
 import shutil
 import subprocess
 import sys
@@ -18,7 +20,7 @@ import zipfile
 import zlib
 from concurrent.futures import FIRST_COMPLETED, wait
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 from dataclasses import dataclass, replace
 from functools import cache, partial
 from pathlib import Path
@@ -362,15 +364,33 @@ def _check_candidate_mesh(project, plate, replay, *, baseline=False):
         cache = stats["candidate_mesh"] = {"identity": identity}
     signature = geometry_checks.verification_signature(project, plate, replay, identity, motion.deposition_digest(replay))
     verdicts = cache.setdefault("verdicts", {})
+    openings = None if baseline else stats.get("baseline_opening_deviations", ())
+
+    def measure_verdict():
+        try:
+            return geometry_checks.check_geometry(project, plate, replay, mesh_cache=cache,
+                                                  baseline_openings=openings)
+        except ValueError as exc:
+            return type(exc), str(exc), getattr(exc, "feature", None)
+
     if signature in verdicts:
         count("geometry_verdict_cache_hits")
+    elif (directory := stats.get("geometry_verdict_dir")) is not None:
+        # Each worker needs the same verdict for identical deposited geometry.
+        name = sha256_bytes(json.dumps((signature, openings), sort_keys=True).encode())
+        with (directory / name).open("a+b") as receipt:
+            fcntl.flock(receipt, fcntl.LOCK_EX)
+            receipt.seek(0)
+            try:
+                verdicts[signature] = pickle.load(receipt)
+                count("geometry_verdict_cache_hits")
+            except (EOFError, pickle.UnpicklingError):
+                verdicts[signature] = measure_verdict()
+                receipt.seek(0)
+                receipt.truncate()
+                pickle.dump(verdicts[signature], receipt)
     else:
-        try:
-            verdicts[signature] = geometry_checks.check_geometry(
-                project, plate, replay, mesh_cache=cache,
-                baseline_openings=None if baseline else stats.get("baseline_opening_deviations", ()))
-        except ValueError as exc:
-            verdicts[signature] = (type(exc), str(exc), getattr(exc, "feature", None))
+        verdicts[signature] = measure_verdict()
     verdict = verdicts[signature]
     if isinstance(verdict, tuple):
         kind, message, feature = verdict
@@ -421,6 +441,9 @@ def _evaluate_candidate(
     retain_replay=None,
     shell_probe=None,
     fast_raster_probe=None,
+    baseline_analysis=None,
+    baseline_toolpath=None,
+    measure_roads=False,
     log_prefix="",
 ) -> dict | None:
     def reject(reason):
@@ -434,11 +457,17 @@ def _evaluate_candidate(
     if (path := result.gcode_path) is None:
         return reject("no sliced G-code for quality checks")
 
+    if (path.suffix == ".gz" and baseline_toolpath and result.gcode_sha256
+            and result.gcode_sha256 == baseline_toolpath[0] and analysis is None and summary is None):
+        analysis, summary = baseline_analysis, baseline_toolpath[1]
     if summary is not None:
         analysis = summary.pop("_analysis", analysis)
     @cache
     def replay(path):
-        parsed = analysis if analysis is not None else motion.analyze(path)
+        has_actual_flow = analysis is not None and any(
+            "peak_actual_flow_mm3_s" in row for row in analysis.feature_motion.values())
+        parsed = analysis if analysis is not None and (not measure_roads or has_actual_flow) else motion.analyze(
+            path, measure_roads=measure_roads)
         if retain_replay is not None and result.gcode_sha256:
             retain_replay[:] = [(result.gcode_sha256, parsed)]
         return parsed
@@ -477,7 +506,7 @@ def _evaluate_candidate(
         if shell_probe is not None and reason.startswith("measured ") and " shell below " in reason:
             face = reason.split()[1]
             try:
-                evidence = local_shell_change(motion.analyze(shell_probe["baseline"]), replay(path),
+                evidence = local_shell_change(baseline_analysis or motion.analyze(shell_probe["baseline"]), replay(path),
                                               face, _shell_sampling_depth(base_settings))
             except (ReplayError, ValueError, KeyError, IndexError):
                 evidence = None
@@ -706,8 +735,10 @@ def _checked_fast_flow(result, analysis, context):
     return {**evidence, "peak_actual_mm3_s": max(actual.values()), "inherited_roads": sum(roads.values())}
 
 
-def _checked_actual_flow(result, limit):
-    peak = max((row.get("peak_actual_flow_mm3_s", 0) for row in motion.analyze(result.gcode_path, measure_roads=True).feature_motion.values()), default=0)
+def _checked_actual_flow(result, limit, analysis=None):
+    if analysis is None or not any("peak_actual_flow_mm3_s" in row for row in analysis.feature_motion.values()):
+        analysis = motion.analyze(result.gcode_path, measure_roads=True)
+    peak = max((row.get("peak_actual_flow_mm3_s", 0) for row in analysis.feature_motion.values()), default=0)
     if not 0 < peak <= limit * 1.001:
         raise ValueError("actual deposition flow is unknown or exceeds process flow limit")
     return peak
@@ -1024,7 +1055,122 @@ def _checked_project(winner, plate):
     return state
 
 
-def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assessment_pool=None) -> int:
+def _check_placement(comparator, flow_ctx, goal, state, gcode, rotation=None, target=None, *,
+                    result=None, probe=None, check_flow=False, check_actual=False, record_timing=False):
+    needs_repair_evidence = probe is not None and goal == "fast"
+    flow_metrics = {}
+    if check_flow:
+        if flow_ctx is None:
+            raise ValueError("machine extrusion envelope unavailable")
+        *_, flow_metrics["peak_commanded_flow"] = deposition.checked_road_metrics(result, gcode, flow_ctx["env"])
+        if check_actual:
+            flow_metrics["peak_actual_flow"] = _checked_actual_flow(result, flow_ctx["flow"], gcode)
+    measured = comparator(state, gcode, rotation, target,
+                          minimum_quality=None if needs_repair_evidence else _placement_floors(goal)[1])
+    measured.update(flow_metrics)
+    if probe is not None:
+        probe.update(measured, **({"replay_s": gcode.total_s, "time_s": result.total_s, "grams": result.grams}
+                                  if record_timing else {}))
+    if reason := _placement_rejection(measured, goal):
+        raise ValueError(reason)
+    return measured
+
+def _assess_record(result, state, record, measure_candidate, context, strong_capacity, fast_context, *, piece=False, check_flow=True, include_capacity=True,
+                   layout=False, include_local=True, bead_trial=None, probe=None, **extra):
+    piece_measure, piece_compare, piece_quality_compare, local_flow, repair_flow, goal, use_capacity, check_local_parent = context
+    local = include_local and bool(record.get("local_goal"))
+    local_target = record.get("local_construction_target") if include_local else None
+    if (record.get("local_goal") or local_target is not None) and result.gcode_path:
+        extra["measure_roads"] = True
+    if bead_trial is None and record.get("bead_record"):
+        bead_trial = {k: record["bead_record"][k] for k in ("stock_width", "requested_width", "stock_median", "flow_limit")}
+
+    comparer = None
+    if piece:
+        comparer = piece_compare
+    elif local or record.get("raster_piece"):
+        local_parent = record["construction_parent"] if local_target is not None else None
+        local_mode = local_parent is not None
+        placement_goal = goal if local else "fast"
+
+        def comparer(state, gcode, rotation, target):
+            measured = _check_placement(
+                piece_measure, local_flow if (local or local_mode) else repair_flow,
+                placement_goal, state, gcode, rotation, target, result=result, probe=probe,
+                check_flow=check_flow if local else bool(record.get("construction_repair") or local_mode),
+                check_actual=local or local_mode, record_timing=not local)
+            if local_mode:
+                (probe if probe is not None else measured)["local_parent_evidence"] = check_local_parent(
+                    state, gcode, local_parent, placement_goal)
+            return measured
+    elif include_local and record.get("placement_shell"):
+        comparer = piece_quality_compare
+
+    capacity_compare = None
+    if include_capacity and use_capacity:
+        if piece_measure is not None:
+            def capacity_compare(state, gcode, rotation, target):
+                measured = _check_placement(piece_measure, None, record.get("goal") or goal, state, gcode, rotation, target)
+                return {key: measured[key] for key in ("deposited_capacity_pct", "deposited_capacity") if key in measured}
+        elif piece_compare is not None:
+            capacity_compare = partial(piece_compare, capacity_only=True)
+
+    return measure_candidate(
+        result, state, quality_comparable=not record["reoriented"], layout=layout,
+        fast_context=fast_context if record.get("fast_only") else None,
+        bead_trial=bead_trial or None, rotation=record.get("rotation"),
+        strong_capacity=strong_capacity if include_capacity else None,
+        piece_compare=comparer,
+        capacity_compare=capacity_compare,
+        target=record.get("target") if piece else None, **extra,
+    ), bead_trial or {}
+
+_balanced_worker_context = None
+
+
+def _balanced_worker(path, result, data, record, bead, piece):
+    global _balanced_worker_context
+    if _balanced_worker_context is None or _balanced_worker_context[0] != path:
+        with path.open("rb") as stream:
+            spec, baseline, stock = pickle.load(stream)
+        project = Project(spec["path"], data=spec["data"])
+        plate, depth = spec["plate"], spec["depth"]
+        memo = {(project, baseline, plate, depth): stock}
+        def comparator(**options):
+            return piece_capacity.comparison(project, spec["input_sha"], plate, baseline, depth,
+                                             baseline_memo=memo, geometry_check=_check_candidate_mesh, **options)[0]
+
+        quality_compare = comparator(quality_only=True) if spec["placement_quality"] else None
+        piece_measure = (comparator(verify_mesh=True, measure_only=True, defer_baseline=True, defer_baseline_geometry=True)
+                         if spec["placement_capacity"] else None)
+        strong = None
+        if spec["strong"]:
+            strong, _ = _strong_capacity(project, spec["input_sha"], plate, spec["baseline_result"],
+                                         lambda _: baseline, report_bending=True)
+        _balanced_worker_context = path, spec, project, quality_compare, piece_measure, strong, baseline
+    _, spec, project, quality_compare, piece_measure, strong, baseline = _balanced_worker_context
+    stats = spec["stats"]
+    state = Project(project.path, data=data)
+    stats["runtime"] = {}
+    token = run_stats.set(stats)
+    messages = io.StringIO()
+    try:
+        def measure(result, state, *, layout=False, **checks):
+            return _evaluate_candidate(result, state, baseline_project=project, **spec["measurement"], **checks)
+
+        context = (piece_measure, None, quality_compare, spec["local_flow"], None, "balanced",
+                   spec["placement_capacity"], None)
+        with redirect_stdout(messages):
+            metrics, _ = _assess_record(result, state, record, measure, context, strong, None, piece=piece,
+                                        bead_trial=bead,
+                                        baseline_analysis=baseline)
+        return metrics, bead, messages.getvalue(), stats["runtime"]
+    finally:
+        stats.pop("road_ownership", None)
+        run_stats.reset(token)
+
+
+def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assessment_pool=None, assessment_context=None) -> int:
     if args.baseline_output and args.baseline_output.suffix.lower() != ".3mf":
         raise ValueError("--baseline-output requires an editable .3mf")
     default_budget = 65 if args.goal == "all" else SINGLE_GOAL_BUDGET
@@ -1109,13 +1255,15 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
                   f"opening {deviation['feature_bounds_mm']}, {deviation['classification']}, depth {deviation['depth_mm']:.3f} mm.", flush=True)
     gcode_analysis = {**baseline_summary["diagnostics"], "volumes": baseline_summary.get("volumes", {}),
                       "support_mm3": baseline_summary.get("support_mm3", 0), "quality": baseline_summary["quality"]}
+    baseline_analysis = baseline_replay(base_result.gcode_path) if base_result.gcode_path else None
     quality_base = baseline_summary["quality"]
     piece_measure = repair_flow = local_flow = local_baseline = None
     piece_compare = piece_quality_compare = None
     raster_trials_measured, phase_trials = [], []
     strong_capacity, capacity_baseline = (None, {})
+    baseline_memo = {}
     if measure_baseline_capacity or (multi_object and eligible and budget_used < search_end):
-        baseline_memo, shell_depth = {}, _shell_sampling_depth(base_settings)
+        shell_depth = _shell_sampling_depth(base_settings)
         def baseline_piece_compare(**kwargs):
             if base_result.gcode_path is None:
                 raise ValueError("missing baseline G-code")
@@ -1148,8 +1296,7 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
             except ValueError as exc:
                 piece_measure = local_baseline = None
                 print(f"  Local construction trials unavailable: {exc}")
-        baseline_memo.clear()
-    baseline_replay.cache_clear()
+
     structural_metric = ("deposited_capacity_pct"
                          if capacity_baseline and "unavailable" not in capacity_baseline
                          else "stiffness_pct")
@@ -1171,7 +1318,7 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
     if fast_context:
         @cache
         def stock_over_limit():
-            return deposition.over_limit_roads(motion.analyze(base_result.gcode_path), fast_context["flow"], stock=True)
+            return deposition.over_limit_roads(baseline_analysis, fast_context["flow"], stock=True)
         fast_context["stock_over_limit"] = stock_over_limit
     fast_unavailable = None
     if "fast" in goals and fast_context is None:
@@ -1270,103 +1417,59 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
         protected = set((parent.get("deposited_capacity") or {}).get("by_object", {})) - construction_repair.editable_placements(base_project, plate)
         return construction_repair.unchanged_placements(parent, measured, target, protected)
 
+    measurement = dict(quality_base=quality_base, base_settings=base_settings, bounds=bounds,
+                       base_volumes=baseline_summary.get("volumes", {}), sections=sections,
+                       baseline_ranges=baseline_ranges, baseline_deposition=baseline_summary.get("deposition_digest"),
+                       baseline_toolpath=(base_result.gcode_sha256, baseline_summary))
+
     def measure_candidate(result, state, *, layout=False, **checks):
         if layout:
             if result.timing_verdict(layout_parent["result"].total_s, result.total_s) != "faster":
                 print("  Rejected: layout did not improve the native finalist beyond timing tolerance")
                 return None
             checks["piece_compare"] = lambda project, replay, rotation, target: layout_check(result, project, replay)
-        return _evaluate_candidate(
-            result, state, quality_base, base_settings, bounds,
-            baseline_summary.get("volumes", {}), sections=sections,
-            baseline_ranges=baseline_ranges, baseline_project=base_project,
-            baseline_deposition=baseline_summary.get("deposition_digest"), **checks,
-        )
-
-    def check_placement(comparator, flow_ctx, goal, state, gcode, rotation=None, target=None, *,
-                        result=None, probe=None, check_flow=False, check_actual=False, record_timing=False):
-        needs_repair_evidence = probe is not None and goal == "fast"
-        measured = comparator(state, gcode, rotation, target,
-                              minimum_quality=None if needs_repair_evidence else _placement_floors(goal)[1])
-        if check_flow:
-            if flow_ctx is None:
-                raise ValueError("machine extrusion envelope unavailable")
-            *_, measured["peak_commanded_flow"] = deposition.checked_road_metrics(result, gcode, flow_ctx["env"])
-            if check_actual:
-                measured["peak_actual_flow"] = _checked_actual_flow(result, flow_ctx["flow"])
-        if probe is not None:
-            probe.update(measured, **({"replay_s": gcode.total_s, "time_s": result.total_s, "grams": result.grams}
-                                      if record_timing else {}))
-        if reason := _placement_rejection(measured, goal):
-            raise ValueError(reason)
-        return measured
+        return _evaluate_candidate(result, state, baseline_project=base_project,
+                                   baseline_analysis=baseline_analysis, **measurement, **checks)
 
     parent_comparisons = {}
 
     def check_local_parent(state, gcode, parent, goal):
         source = parent["result"]
-        key = (source.sha256, str(source.gcode_path))
-        if key not in parent_comparisons:
-            parent_comparisons[key], _ = piece_capacity.comparison(
-                _checked_project(parent, plate), source.sha256, plate, motion.analyze(source.gcode_path),
-                _shell_sampling_depth(base_settings), verify_mesh=True, measure_only=True)
-        measured = parent_comparisons[key](state, gcode)
+        identity = source.sha256, source.gcode_path
+        if identity not in parent_comparisons:
+            reference = baseline_analysis if source.gcode_path == base_result.gcode_path else motion.analyze(source.gcode_path)
+            parent_comparisons[identity], _ = piece_capacity.comparison(
+                _checked_project(parent, plate), source.sha256, plate, reference, _shell_sampling_depth(base_settings),
+                verify_mesh=True, measure_only=True)
+        measured = parent_comparisons[identity](state, gcode)
         if reason := _placement_rejection(measured, goal):
             raise ValueError(f"construction parent: {reason}")
         return measured
 
-    def placement_comparison(result, *, piece=False, local=False, placement_shell=False, raster=False,
-                             repair=None, local_parent=None, probe=None, check_flow=True, capacity_only=False,
-                             capacity_goal=None):
-        if capacity_only:
-            if structural_metric != "deposited_capacity_pct" or not multi_object:
-                return None
-            if piece_measure is None:
-                return partial(piece_compare, capacity_only=True) if piece_compare else None
-            def compare_capacity(state, gcode, rotation, target):
-                measured = check_placement(piece_measure, None, capacity_goal or goals[0], state, gcode, rotation, target)
-                return {key: measured[key] for key in ("deposited_capacity_pct", "deposited_capacity") if key in measured}
-            return compare_capacity
-        if piece:
-            return piece_compare
-        if placement_shell and not (local or raster):
-            return piece_quality_compare
-        if not (local or raster):
-            return None
-        def compare(state, gcode, rotation, target):
-            local_mode = local_parent is not None
-            measured = check_placement(
-                piece_measure, local_flow if (local or local_mode) else repair_flow,
-                goals[0] if local else "fast", state, gcode, rotation, target, result=result, probe=probe,
-                check_flow=check_flow if local else bool(repair or local_mode),
-                check_actual=local or local_mode, record_timing=not local)
-            if local_mode:
-                (probe if probe is not None else measured)["local_parent_evidence"] = check_local_parent(
-                    state, gcode, local_parent, goals[0] if local else "fast")
-            return measured
-        return compare
+    def assess_record(result, state, record, **checks):
+        context = (piece_measure, piece_compare, piece_quality_compare, local_flow, repair_flow, goals[0],
+                   structural_metric == "deposited_capacity_pct" and multi_object, check_local_parent)
+        return _assess_record(result, state, record, measure_candidate, context, strong_capacity, fast_context, **checks)
 
-    def assess_record(result, state, record, *, piece=False, check_flow=True, include_capacity=True,
-                      layout=False, include_local=True, bead_trial=None, probe=None, **extra):
-        local_target = record.get("local_construction_target") if include_local else None
-        if bead_trial is None and record.get("bead_record"):
-            bead_trial = {k: record["bead_record"][k] for k in ("stock_width", "requested_width", "stock_median", "flow_limit")}
-        comparer = placement_comparison(
-            result, piece=piece, local=bool(record.get("local_goal")) if include_local else False,
-            placement_shell=record.get("placement_shell") if include_local else False,
-            raster=record.get("raster_piece"), repair=record.get("construction_repair"),
-            probe=probe, check_flow=check_flow,
-            local_parent=record["construction_parent"] if local_target is not None else None)
-        return measure_candidate(
-            result, state, quality_comparable=not record["reoriented"], layout=layout,
-            fast_context=fast_context if record.get("fast_only") else None,
-            bead_trial=bead_trial or None, rotation=record.get("rotation"),
-            strong_capacity=strong_capacity if include_capacity else None,
-            piece_compare=comparer,
-            capacity_compare=(placement_comparison(result, capacity_only=True, capacity_goal=record.get("goal"))
-                              if include_capacity else None),
-            target=record.get("target") if piece else None, **extra,
-        ), bead_trial or {}
+    worker_context = None
+    if (assessment_context is not None and goals == ("balanced",) and not baseline_geometry_failure
+            and baseline_analysis is not None and fallback_slot and budget_used < search_end):
+        depth = _shell_sampling_depth(base_settings)
+        stock = baseline_memo.get((base_project, baseline_analysis, plate, depth), {})
+        # Runtime-only baseline data is written once and read once by each worker.
+        stats = run_stats.get()
+        spec = dict(path=base_project.path, data=base_project.data, plate=plate, depth=depth, input_sha=input_sha,
+                    stats=dict(geometry=stats["geometry"], baseline_geometry=stats.get("baseline_geometry"),
+                               baseline_opening_deviations=stats.get("baseline_opening_deviations", ()),
+                               geometry_verdict_dir=assessment_context.parent),
+                    baseline_result=base_result,
+                    placement_quality=bool(piece_quality_compare),
+                    placement_capacity=bool(piece_measure and structural_metric == "deposited_capacity_pct"),
+                    strong=bool(strong_capacity), local_flow={k: v for k, v in (local_flow or {}).items() if k != "capacity"} or None,
+                    measurement=measurement)
+        with assessment_context.open("wb") as stream:
+            pickle.dump((spec, baseline_analysis, stock), stream, protocol=pickle.HIGHEST_PROTOCOL)
+        worker_context = assessment_context
 
     def finish(digest, bead_record, assess, result, fresh_attempted, summary=None):
         nonlocal budget_used, fresh_slices
@@ -1530,11 +1633,19 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
                                                 gcode_sha256=result.gcode_sha256, replay=lambda _: analysis)
                 except ReplayError:
                     summary = None
-            metrics, _ = assess_record(
-                result, effective, record_spec, piece=piece_trial, layout=layout,
-                bead_trial=bead_record if joint_wall else None, probe=placement_probe, summary=summary, analysis=analysis, retain_replay=latest_replay,
-                orientation_probe=probe if reoriented else None, shell_probe=probe if quality_only else None,
-                fast_raster_probe=probe if raster_feedback else None)
+            if summary is not None and "_balanced" in summary:
+                metrics, measured_bead, messages, times = summary["_balanced"]
+                if measured_bead is not None:
+                    bead_record.update(measured_bead)
+                print(messages, end="")
+                for name, elapsed in times.items():
+                    count(name, elapsed)
+            else:
+                metrics, _ = assess_record(
+                    result, effective, record_spec, piece=piece_trial, layout=layout,
+                    bead_trial=bead_record if joint_wall else None, probe=placement_probe, summary=summary, analysis=analysis, retain_replay=latest_replay,
+                    orientation_probe=probe if reoriented else None, shell_probe=probe if quality_only else None,
+                    fast_raster_probe=probe if raster_feedback else None)
             if raster_feedback and summary is not None:
                 placement_probe["raster_volumes"] = summary["volumes"]
                 if probe is not None:
@@ -1613,7 +1724,12 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
             return candidate
         log_target = changes[0].object_id if source == "placement wall speed" else target
         description = f"{source} {assignment}" + (f" on object {log_target}" if log_target is not None else "")
-        return data, partial(finish, digest, bead_record, assess), description
+        job = None
+        if (worker_context is not None and probe is None and local_target is None
+                and not (layout or fast_only or raster_piece or source.startswith("infill raster"))):
+            worker_record = {**record_spec, "construction_parent": None}
+            job = worker_record, bead_record if joint_wall else None, piece_trial
+        return data, partial(finish, digest, bead_record, assess), description, job
 
     def slice_candidate(data):
         fresh_attempted = False
@@ -1638,62 +1754,96 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
 
     def evaluate(state, assignment=None, **options):
         if (prepared := prepare(state, assignment, **options)) is not None:
-            data, finish_fn, description = prepared
+            data, finish_fn, description, _ = prepared
             announce(description)
+            # A dependent trial can use the assessment pool for its placements.
             return finish_fn(*slice_candidate(data))
 
-    def worker(data, parallel_summary):
+    def slice_worker(data):
         local = {"runtime": {}}
         token, process_token = run_stats.set(local), slice_processes.set(processes)
         try:
             result, fresh_attempted = slice_candidate(data)
-            sliced, summary = time.monotonic(), None
-            if (parallel_summary and not isinstance(result, Exception)
-                    and result.gcode_path and not _slice_issues(result, base_result.warning)):
-                try:
-                    depth, path = float(_shell_sampling_depth(base_settings)), result.gcode_path
-                    retain = bool(strong_capacity or piece_compare or piece_quality_compare or piece_measure)
-                    summary, times = assessment_pool.submit(
-                        _batch_summary, path, depth, result.gcode_sha256, retain).result()
-                    for k, v in times.items():
-                        count(k, v)
-                except (BrokenProcessPool, OSError, ReplayError):
-                    pass
-            return result, fresh_attempted, local["runtime"], sliced, summary
+            return result, fresh_attempted, local["runtime"]
         finally:
             slice_processes.reset(process_token)
             run_stats.reset(token)
 
-    def batches(assignments, stop, source, measured=None):
-        active = {}
+    def submit_assessment(result, data, job):
+        if (assessment_pool is None or isinstance(result, Exception) or not result.gcode_path
+                or _slice_issues(result, base_result.warning)):
+            return None
+        try:
+            if job is not None:
+                return assessment_pool.submit(_balanced_worker, worker_context, result, data, *job)
+            depth, path = float(_shell_sampling_depth(base_settings)), result.gcode_path
+            retain = bool(strong_capacity or piece_compare or piece_quality_compare or piece_measure)
+            return assessment_pool.submit(_batch_summary, path, depth, result.gcode_sha256, retain)
+        except (BrokenProcessPool, OSError, ReplayError):
+            return None
+
+    def finish_assessment(finish_fn, sliced, job, future=None):
+        result, fresh_attempted, runtime = sliced
+        summary = None
+        if future is not None:
+            try:
+                payload = future.result()
+                if job is not None:
+                    summary = {"_balanced": payload}
+                else:
+                    summary, times = payload
+                    for name, elapsed in times.items():
+                        count(name, elapsed)
+            except (BrokenProcessPool, OSError, ReplayError):
+                pass
+        for name, elapsed in runtime.items():
+            count(name, elapsed)
+        return finish_fn(result, fresh_attempted, summary)
+
+    def batches(assignments, stop, source=None, measured=None, **options):
+        slices, assessments = {}, {}
         exhausted = False
-        while active or (not exhausted and fallback_slot and budget_used < stop):
-            while not exhausted and len(active) < args.jobs and budget_used + len(active) < stop:
+        pending_limit = args.jobs + (processes.max_slicers if worker_context is not None else 0)
+        while slices or assessments or (not exhausted and fallback_slot and budget_used < stop):
+            while not exhausted and len(slices) + len(assessments) < pending_limit and budget_used + len(slices) + len(assessments) < stop:
                 assignment = next(assignments, None)
                 if assignment is None:
                     exhausted = True
                     break
-                prepared = (prepare(base_project, assignment, source=source) if isinstance(assignment, dict)
-                            else prepare(base_project, piece_edits=assignment, source="placement wall speed"))
+                if source is None:
+                    prepared = assignment
+                elif isinstance(assignment, dict):
+                    prepared = prepare(base_project, assignment, source=source, **options)
+                else:
+                    prepared = prepare(base_project, piece_edits=assignment, source="placement wall speed")
                 if prepared is None:
                     continue
-                data, finish_fn, description = prepared
+                data, finish_fn, description, job = prepared
                 announce(description)
                 if pool is None:
                     candidate = finish_fn(*slice_candidate(data))
                     if candidate is not None and measured is not None:
                         measured.append(candidate)
                 else:
-                    future = pool.submit(worker, data, assessment_pool is not None)
-                    active[future] = finish_fn
+                    future = pool.submit(slice_worker, data)
+                    slices[future] = finish_fn, data, job
+            active = set(slices) | set(assessments)
             if not active:
                 break
             done, _ = wait(active, return_when=FIRST_COMPLETED)
             for future in done:
-                result, fresh_attempted, runtime, finished, summary = future.result()
-                for k, v in runtime.items():
-                    count(k, v)
-                candidate = active.pop(future)(result, fresh_attempted, summary)
+                if future in slices:
+                    finish_fn, data, job = slices.pop(future)
+                    sliced = future.result()
+                    # When the batch has drained, use the idle pool for placements.
+                    if job is None or not (multi_object and exhausted and not slices and not assessments):
+                        if submitted := submit_assessment(sliced[0], data, job):
+                            assessments[submitted] = finish_fn, sliced, job
+                            continue
+                    candidate = finish_assessment(finish_fn, sliced, job)
+                else:
+                    finish_fn, sliced, job = assessments.pop(future)
+                    candidate = finish_assessment(finish_fn, sliced, job, future)
                 if candidate is not None and measured is not None:
                     measured.append(candidate)
 
@@ -1991,20 +2141,38 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
                     "Automatic trials need six. Raise --budget to leave room."
                     + (" To set a cusp error limit, use --surface-error-mm." if slots and goals != ("strong",) else ""))
             print(f"  {hint}", file=sys.stderr)
-    if allow_regions:
-        for goal in (("fast", "quality", "strong") if joint else goals):
-            if budget_used >= search_end:
-                break
-            if (state := layer_regions.with_regions(project, plate, goal=goal, sections=sections, caps=cal_caps,
-                                                    surface_error_mm=args.surface_error_mm)) is not None:
-                evaluate(state, {}, source=f"{goal} regions", regions=True)
+    def balanced_heights():
+        if "balanced" not in goals or not piece_quality_compare:
+            return
+        heights = next((k["values"] for k in catalogs["balanced"] if k["key"] == "layer_height"), ())
+        admissible = [v for v in sorted(heights, key=float)
+                      if (changes := _build_changes(base_project, plate, {"layer_height": v}))
+                      and all(float(v) > _first(base_settings.get(c.object_id, {}), "layer_height") for c in changes)
+                      and not _guard_changes(base_project, changes, shapes, eligible, cal_caps, validated_flow)]
+        if admissible:
+            preferred = next((v for v in PREFERRED["balanced"]["layer_height"] if v in admissible), admissible[0])
+            for height in dict.fromkeys((preferred, admissible[-1])):
+                trial = prepare(base_project, {"layer_height": height}, source="Balanced layer height")
+                if trial is not None:
+                    yield trial
 
-    if base_result.support_s:
-        support_bundle = {"support_type": "tree(auto)", "independent_support_layer_height": "1",
-                          **({} if any(risky for risky, _ in shapes.values()) else {"support_on_build_plate_only": "1"})}
-        evaluate(base_project, support_bundle, source="support bundle")
-    if filament_changes:
-        evaluate(base_project, {"flush_into_infill": "1"}, source="filament bundle")
+    def startup_trials():
+        if allow_regions:
+            for goal in (("fast", "quality", "strong") if joint else goals):
+                state = layer_regions.with_regions(project, plate, goal=goal, sections=sections, caps=cal_caps,
+                                                  surface_error_mm=args.surface_error_mm)
+                if state is not None:
+                    yield prepare(state, {}, source=f"{goal} regions", regions=True)
+        if base_result.support_s:
+            support_bundle = {"support_type": "tree(auto)", "independent_support_layer_height": "1",
+                              **({} if any(risky for risky, _ in shapes.values()) else {"support_on_build_plate_only": "1"})}
+            yield prepare(base_project, support_bundle, source="support bundle")
+        if filament_changes:
+            yield prepare(base_project, {"flush_into_infill": "1"}, source="filament bundle")
+        if goals == ("balanced",):
+            yield from balanced_heights()
+
+    batches((trial for trial in startup_trials() if trial is not None), search_end)
 
     raster_candidates, rejected_raster_correction = [], None
     if (goals == ("fast",) and search_end - budget_used >= 4
@@ -2013,7 +2181,7 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
         if list(search_mod.raster_trials(gcode_analysis.get("bottlenecks", {}), base_result.tolerance_s)):
             if resolved := construction_search.raster_settings(
                     base_project, gcode_analysis.get("config") or {}, sorted(eligible), baseline_metrics["flow_cap"]):
-                parsed = motion.analyze(base_result.gcode_path)
+                parsed = baseline_analysis
                 if slices := construction_search.layer_sections(base_project, plate, parsed):
                     rasters = construction_search.raster_recipes(slices, *resolved)
         if rasters and multi_object:
@@ -2085,8 +2253,8 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
         if raster_candidates and budget_used < search_end and len(eligible) == 1:
             if matching := [r for r in raster_candidates if (vol_match(reference_volumes, r.get("raster_volumes", {})) or {}).get("matched")]:
                 parent = min(matching, key=lambda r: r["raster_replay_s"])
-                parent_replay = motion.analyze(parent["result"].gcode_path)
-                if stock_replay_s - parent_replay.total_s > base_result.tolerance_s:
+                parent_seconds = parent["raster_replay_s"]
+                if stock_replay_s - parent_seconds > base_result.tolerance_s:
                     oid = next(iter(eligible))
                     settings = {k: Project._setting_text(v) for k, v in base_settings[oid].items()}
                     old_h, nozzle = _first(settings, "layer_height"), _first(gcode_analysis["config"], "nozzle_diameter")
@@ -2094,9 +2262,10 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
                     options = []
                     next_h = next((h for h in (.16, .20, .24, .26, .28) if old_h + .001 < h <= min(nozzle * .8, cal_caps.get("layer_height", math.inf))), None)
                     if next_h and all(settings.get(k) is not None for k in ("top_shell_layers", "bottom_shell_layers", "top_shell_thickness", "bottom_shell_thickness")):
-                        options.append((parent_replay.total_s * (1 - old_h / next_h), {"layer_height": f"{next_h:g}", **construction_search.shell_layers(settings, next_h)}))
+                        options.append((parent_seconds * (1 - old_h / next_h), {"layer_height": f"{next_h:g}", **construction_search.shell_layers(settings, next_h)}))
                     if width > 0 and (wider := round(min(nozzle * 1.25, width + .05), 2)) > width:
-                        options.append((parent_replay.feature_motion.get("Inner wall", {}).get("extrusion_s", 0) * (1 - width / wider), {"inner_wall_line_width": f"{wider:g}"}))
+                        inner_wall_s = parent["raster_motion"]["bottlenecks"].get("Inner wall", {}).get("extrusion_s", 0)
+                        options.append((inner_wall_s * (1 - width / wider), {"inner_wall_line_width": f"{wider:g}"}))
                     legal = [(gain, bead) for gain, bead in options
                              if (changes := _build_changes(base_project, plate, {**parent["assignment"], **bead}, region_settings.get(base_project))) is not None
                              and not any(k not in {c.key for c in changes} and base_project.get_effective(k, oid) != v for k, v in bead.items())
@@ -2104,7 +2273,7 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
                     if legal and (best_opt := max(legal, key=lambda item: item[0]))[0] > base_result.tolerance_s:
                         child = evaluate(base_project, {**parent["assignment"], **best_opt[1]}, source="infill raster",
                                          block=True, fast_only=bool(fast_context), parent=parent)
-                        raster_parent_check(child, parent, parent_replay.total_s)
+                        raster_parent_check(child, parent, parent_seconds)
 
     # Fast already has a dedicated sparse raster search.
     direction_record = None
@@ -2113,7 +2282,7 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
     fast_direction = goals == ("fast",)
     if (base_result.gcode_path and search_end - budget_used >= 2
             and (not fast_direction or (len(eligible) == 1 and dense_time > base_result.tolerance_s))):
-        direction_analysis = motion.analyze(base_result.gcode_path)
+        direction_analysis = baseline_replay(base_result.gcode_path)
         direction_control = {"feature_motion": direction_analysis.feature_motion,
                              "tolerance_s": base_result.tolerance_s, "volumes": gcode_analysis.get("volumes", {})}
         direction_record = {"proposals": 0, "accepted": 0}
@@ -2157,16 +2326,8 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
         if show_hints and (slices := budget_used - repair_start) > 0:
             print(f"  Construction repair used {slices} candidate {'slice' if slices == 1 else 'slices'}.", file=sys.stderr)
 
-    if "balanced" in goals and piece_quality_compare:
-        heights = next((k["values"] for k in catalogs["balanced"] if k["key"] == "layer_height"), ())
-        admissible = [v for v in sorted(heights, key=float)
-                      if (changes := _build_changes(base_project, plate, {"layer_height": v}))
-                      and all(float(v) > _first(base_settings.get(c.object_id, {}), "layer_height") for c in changes)
-                      and not _guard_changes(base_project, changes, shapes, eligible, cal_caps, validated_flow)]
-        if admissible:
-            preferred = next((v for v in PREFERRED["balanced"]["layer_height"] if v in admissible), admissible[0])
-            height_trials = iter({"layer_height": height} for height in dict.fromkeys((preferred, admissible[-1])))
-            batches(height_trials, search_end, "Balanced layer height")
+    if goals != ("balanced",):
+        batches(balanced_heights(), search_end)
 
     scoped = []
     cooling_values = []
@@ -2371,7 +2532,6 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
     for items, source, opts in (
         (fast_blocks, "measured Fast construction", {"block": True, "fast_only": True}),
         (bead_seeds, "wall count and bead width", {"target": bead_oid if bead_seeds else None, "block": True, "joint_wall": True}),
-        (blocks, "deliberate block", {"block": True}),
     ):
         for assignment in items:
             if budget_used >= block_end or (opts.get("joint_wall") and len(bead_trials) >= bead_slots):
@@ -2382,22 +2542,28 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
     combinations = interleave_trials(
         combination_trials(flat_solos, baseline_metrics, g, resolution=resolution, ranking=policy(g).weights, limits=policy(g).floors)
         for g in goals)
-    if any(g in ("fast", "balanced") for g in goals) and budget_used < refine_start and (first := next(combinations, None)):
-        evaluate(base_project, first, source="combined settings")
+    interactions = interleave_trials(
+        interaction_trials(flat_solos, baseline_metrics, g, resolution=resolution,
+                           ranking=policy(g).weights, limits=policy(g).floors)
+        for g in goals)
 
-    for assignment in interleave_trials(interaction_trials(flat_solos, baseline_metrics, g, resolution=resolution,
-                                                             ranking=policy(g).weights, limits=policy(g).floors)
-                                         for g in goals):
-        if budget_used >= refine_start or interaction_slices >= 2:
-            break
-        before = budget_used
-        evaluate(base_project, assignment, source="interaction", block=True)
-        interaction_slices += budget_used - before
+    def independent_prepared():
+        nonlocal interaction_slices
+        def prepared_items(items, source, **options):
+            for assignment in items:
+                if trial := prepare(base_project, assignment, source=source, **options):
+                    yield trial
 
-    for assignment in combinations:
-        if budget_used >= refine_start:
-            break
-        evaluate(base_project, assignment, source="combined settings")
+        yield from itertools.islice(prepared_items(blocks, "deliberate block", block=True),
+                                    max(0, block_end - budget_used))
+        if any(g in ("fast", "balanced") for g in goals):
+            yield from prepared_items(itertools.islice(combinations, 1), "combined settings")
+        for trial in itertools.islice(prepared_items(interactions, "interaction", block=True), 2):
+            interaction_slices += 1
+            yield trial
+        yield from prepared_items(combinations, "combined settings")
+
+    batches(independent_prepared(), refine_start)
 
     def eligible_seed(c):
         return c["project"] is base_project and not c["regions"] and not c["reoriented"] and _seed_targets(c["changes"], eligible)
@@ -2539,28 +2705,28 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
             eligible=lambda c, g=g: not c.get("same_as_parent") and eligible_for_goal(c, g),
             weights=policy(g).weights,
         )] for g in goals]
-        for goal, seed in interleave_trials(archives):
-            if budget_used >= search_end:
-                break
-            for leader, edits in refinements(goal, seed):
-                state, coupled, bead = leader["project"], leader.get("block", False), bool(leader.get("bead_record"))
-                leader_shapes = _plate_shapes(state, eligible)[1] if leader["reoriented"] else shapes
-                if bead:
-                    flat = _assignment_from_changes(edits)
-                    rate = joint_wall_speed(stock, {**flat, "layer_height": peak} if state is slope_region else flat, cal_caps)
-                    if rate is None or ("inner_wall_speed" in pinned and rate != stock["inner_wall_speed"]):
-                        continue
-                    edits = [c for c in edits if c.key != "inner_wall_speed"]
-                    edits.extend(_build_changes(state, plate, {"inner_wall_speed": rate}, region_settings.get(state)) or ())
-                assignment = _assignment_from_changes(edits)
-                attempts = len(seen)
-                evaluate(state, assignment, source="block refinement" if coupled else "neighbor settings",
-                         regions=leader["regions"], shape_info=leader_shapes, block=coupled,
-                         target=leader.get("target"), joint_wall=bead, fast_only=bool(leader.get("fast_only")),
-                         rotation=leader.get("rotation"), piece_trial=bool(leader.get("piece_trial")),
-                         piece_edits=edits, parent=leader)
-                if len(seen) > attempts:
-                    break
+        def prepared_refinements():
+            for goal, seed in interleave_trials(archives):
+                for leader, edits in refinements(goal, seed):
+                    state, coupled, bead = leader["project"], leader.get("block", False), bool(leader.get("bead_record"))
+                    leader_shapes = _plate_shapes(state, eligible)[1] if leader["reoriented"] else shapes
+                    if bead:
+                        flat = _assignment_from_changes(edits)
+                        rate = joint_wall_speed(stock, {**flat, "layer_height": peak} if state is slope_region else flat, cal_caps)
+                        if rate is None or ("inner_wall_speed" in pinned and rate != stock["inner_wall_speed"]):
+                            continue
+                        edits = [c for c in edits if c.key != "inner_wall_speed"]
+                        edits.extend(_build_changes(state, plate, {"inner_wall_speed": rate}, region_settings.get(state)) or ())
+                    assignment = _assignment_from_changes(edits)
+                    prepared = prepare(state, assignment, source="block refinement" if coupled else "neighbor settings",
+                             regions=leader["regions"], shape_info=leader_shapes, block=coupled,
+                             target=leader.get("target"), joint_wall=bead, fast_only=bool(leader.get("fast_only")),
+                             rotation=leader.get("rotation"), piece_trial=bool(leader.get("piece_trial")),
+                             piece_edits=edits, parent=leader)
+                    if prepared is not None:
+                        yield prepared
+                        break
+        batches(prepared_refinements(), search_end)
         if len(seen) == before:
             break
     if deferred:
@@ -2877,7 +3043,7 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
                     return None, {}, "fresh construction parent identity changed"
                 if issues := _slice_issues(res, base_result.warning):
                     return None, {}, ", ".join(issues)
-                comp = lambda s, g, r, t: check_placement(
+                comp = lambda s, g, r, t: _check_placement(
                     piece_measure, local_flow, goals[0] if winner.get("local_goal") else "fast", s, g, r, t,
                     result=res, check_flow=True, check_actual=True, record_timing=not winner.get("local_goal"))
                 m = measure_candidate(res, parent_project, piece_compare=comp)

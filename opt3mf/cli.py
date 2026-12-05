@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import multiprocessing
+import os
 import sys
+import tempfile
 from collections import Counter, OrderedDict
 from concurrent.futures import ProcessPoolExecutor
 from importlib.machinery import EXTENSION_SUFFIXES
@@ -54,7 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--plate", type=int, default=1, metavar="N", help="plate to optimize (default: 1)")
     p.add_argument("--printer", help="target printer preset (default A1 mini 0.4 for YOLO and geometry imports, embedded printer for other native projects)")
     advanced = p.add_argument_group("Advanced search")
-    advanced.add_argument("--jobs", type=int, default=1, help="concurrent candidate slices (default 1)")
+    advanced.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1),
+                          help="parallel candidate workers (default: up to 8 CPUs; use 1 for serial)")
     advanced.add_argument("--experimental-toolpaths", action="store_true",
                    help="try custom toolpaths on finalists")
     advanced.add_argument("--no-optimize-inner-walls", dest="optimize_inner_walls", action="store_false",
@@ -131,10 +134,12 @@ def cmd_optimize(args: argparse.Namespace) -> int:
             return ordinary._cmd_optimize(args)
         workers = min(jobs, max(1, args.budget or 65))
         assessments = ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
-        with assessments as assessment_pool, parallel_slices(workers) as (pool, processes):
+        with tempfile.TemporaryDirectory(prefix="opt3mf-assessment-") as scratch, \
+                assessments as assessment_pool, parallel_slices(workers) as (pool, processes):
             cpu_token = cpu_pool.set(assessment_pool)
             try:
-                return ordinary._cmd_optimize(args, pool=pool, processes=processes, assessment_pool=assessment_pool)
+                return ordinary._cmd_optimize(args, pool=pool, processes=processes, assessment_pool=assessment_pool,
+                                              assessment_context=Path(scratch) / "baseline")
             finally:
                 cpu_pool.reset(cpu_token)
     finally:
