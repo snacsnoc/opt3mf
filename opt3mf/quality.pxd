@@ -9,7 +9,7 @@ cdef inline object _cell_index(double value):
 cpdef double _point_segment(double px, double py, double x0, double y0, double x1, double y1) except *
 
 cdef class _Grid:
-    cdef public object a, widths
+    cdef public object a, widths, x0, y0, x1, y1
     cdef public dict cells
     cdef public double radius
 

@@ -9,6 +9,7 @@ import json
 import math
 import multiprocessing
 import os
+import pickle
 import re
 import shutil
 import signal
@@ -646,6 +647,31 @@ def rank_finalists(rows, replay, limit=4, *, progress=False, bridge_control=None
     return finalists
 
 
+def _construction_key(recipe):
+    def structural(settings):
+        return {k: v for k, v in settings.items()
+                if not k.endswith(("_speed", "_acceleration"))
+                and not k.startswith("machine_max_acceleration_")
+                and k not in ("enable_height_slowdown", "slow_down_layer_time", "filament_max_volumetric_speed")}
+
+    base = dict(recipe, settings=structural(recipe.get("settings", {})))
+    if scoped := recipe.get("object_settings"):
+        placements = {oid: kept for oid, settings in scoped.items() if (kept := structural(settings))}
+        if placements:
+            base["object_settings"] = placements
+        else:
+            del base["object_settings"]
+    return key(base)
+
+
+def _stock_motion_fallback(rows, control, incumbent, tried):
+    stock = _construction_key(control["recipe"])
+    return min((r for r in rows if r["sha256"] not in tried and r["score"] > incumbent["score"]
+                and r.get("geometry_feasible") and not _bridge_start_regression(control, r)
+                and _construction_key(r["recipe"]) == stock),
+               key=lambda r: (-r["score"], r["grams"], r["sha256"]), default=None)
+
+
 def _finalist_alternates(shortlisted, failed):
     seen = set()
     for row, trial in shortlisted:
@@ -655,12 +681,14 @@ def _finalist_alternates(shortlisted, failed):
             yield row
 
 
-def _placement_comparison(project, input_sha, plate, baseline, objects):
+def _placement_comparison(project, input_sha, plate, baseline, objects, stock=None):
     from .piece_capacity import comparison
 
     settings = {obj["id"]: project.settings_snapshot(obj["id"]) for obj in objects}
-    compare, _ = comparison(project, input_sha, plate, baseline, quality.shell_sampling_depth(settings),
-                            measure_only=True, defer_baseline=True, diagnose_bottom=True)
+    depth = quality.shell_sampling_depth(settings)
+    memo = {(project, baseline, plate, depth): stock} if stock is not None else None
+    compare, _ = comparison(project, input_sha, plate, baseline, depth, measure_only=True,
+                            defer_baseline=True, diagnose_bottom=True, baseline_memo=memo)
     return compare
 
 
@@ -764,6 +792,11 @@ def optimize(args):
                     raw_output, export.output_provenance(raw_output),
                     *((args.baseline_output, export.output_provenance(args.baseline_output)) if args.baseline_output else ())]
     export.validate_output_paths(args.input, destinations)
+    report = export.output_provenance(output)
+    export.check_output_companions(
+        [(path, report) for path in (output.with_suffix(".gcode.3mf"), raw_output, export.output_provenance(raw_output))],
+        [(export.output_provenance(path), path) for path in (output, args.baseline_output) if path],
+    )
     backend = "adaptive"
     if getattr(args, "allow_reorient", False):
         print("YOLO tries eligible orientations automatically. --allow-reorient is redundant.", flush=True)
@@ -910,13 +943,6 @@ def _measure_deposition(result, recipe, state, analysis, fingerprint, context, c
     measured = observations(result, analysis, context["cases"], rotation, context["single"], context["env"],
                             offset, cache["sections"], fingerprint=fingerprint, components=context["components"])
     if not context["single"]:
-        if cache["baseline"] is None:
-            cache["baseline"] = analyze(context["baseline_path"])
-            try:
-                cache["piece_compare"] = _placement_comparison(
-                    cache["project"], context["input_sha"], context["plate"], cache["baseline"], cache["project"].objects_on_plate(context["plate"]))
-            except ValueError as exc:
-                cache["piece_error"] = str(exc)
         measured.update(placement_evidence(cache["piece_compare"], cache["piece_error"], state, analysis))
     return measured
 
@@ -948,17 +974,24 @@ def _init_search_worker(context):
     project = Project(context["path"], data=context["project"])
     _search_worker.update(context=context, project=project, geometry={}, model_ids={}, mesh={}, offsets={}, sections={},
                           baseline=None, piece_compare=None, piece_error=None, openings=list(context["baseline_openings"]))
-    _search_worker["quality_cache"] = OrderedDict()
+    if not context["single"]:
+        with context["placement_reference"].open("rb") as stream:
+            baseline, stock, error = pickle.load(stream)
+        _search_worker["baseline"], _search_worker["piece_error"] = baseline, error
+        if error is None:
+            _search_worker["piece_compare"] = _placement_comparison(
+                project, context["input_sha"], context["plate"], baseline, project.objects_on_plate(context["plate"]), stock)
+    _search_worker["baseline_quality"] = next(iter(context["quality_geometry"]), None)
 
 
 def _assess_search_candidate(result, recipe, data):
     cache = _search_worker
     context, project = cache["context"], cache["project"]
     times = {}
-    token = run_stats.set({"runtime": times, "geometry": cache["quality_cache"]})
+    token = run_stats.set({"runtime": times, "geometry": context["quality_geometry"],
+                           "baseline_geometry": cache["baseline_quality"]})
     try:
-        with timed("search_evaluation_s"):
-            measured = _search_measurement(result, recipe, Project(project.path, data=data), context, cache)
+        measured = _search_measurement(result, recipe, Project(project.path, data=data), context, cache)
         return measured, cache["offsets"].get(recipe.get("pose")), times
     finally:
         run_stats.reset(token)
@@ -1072,11 +1105,12 @@ def run_search(
         return _geometry_verdict(project, state, plate, analysis, fingerprint, local_cache, baseline_openings)
 
     piece_compare, piece_error = None, None
+    placement_stock = {} if pool is not None else None
     if not single:
         objects = project.objects_on_plate(plate)
         print(f"  Measuring the control's geometry and quality for {len(objects)} placements...", flush=True)
         try:
-            piece_compare = _placement_comparison(project, input_sha, plate, baseline, objects)
+            piece_compare = _placement_comparison(project, input_sha, plate, baseline, objects, placement_stock)
         except ValueError as exc:
             piece_error = str(exc)
             print(f"  Per-placement capacity unavailable: {exc}", flush=True)
@@ -1119,9 +1153,9 @@ def run_search(
         except (*ERRORS, KeyError) as exc:
             path_skip = str(exc)
             print(f"  Skipping experimental toolpaths: {path_skip}.", flush=True)
-    can_try_paths = experimental_paths and path_skip is None
-    # Eligible rewrites can repair a parent whose native bridges regress.
-    bridge_control = None if can_try_paths else control
+    custom_reserve = min(4, budget // 5) if experimental_paths and path_skip is None and baseline.config.get("print_sequence") == "by layer" else 0
+    native_budget = budget - custom_reserve
+    can_try_paths = custom_reserve > 0
 
     eligible = project.editable_objects(plate)
     global_ok = (len(info["filaments"]) == 1 and len([p for p in info["plates"] if p["objects"]]) == 1
@@ -1278,7 +1312,7 @@ def run_search(
     ]).encode())
 
     @timed("search_evaluation_s")
-    def evaluate(trial, recipe, state, prepared=None):
+    def evaluate(trial, recipe, state):
         if issues := slicer.slice_issues(trial, control_warning):
             raise ValueError("; ".join(issues))
         pose, gcode_sha, cache = recipe.get("pose"), getattr(trial, "gcode_sha256", None), None
@@ -1298,23 +1332,21 @@ def run_search(
                     if not isinstance(measured["filament_g"], dict):
                         raise ValueError("cached filament usage must be an object")
                     measured["filament_g"] = {int(k): v for k, v in measured["filament_g"].items()}
-                if single and offset is not None:
-                    pose_offsets[pose] = tuple(offset)
-                return measured
+                return measured, offset
 
             if (cached := read_json_cache(cache, parse_cached, hit_event="evaluation_cache_hits")) is not None:
                 return cached
-        if prepared is not None:
-            measured, offset, _ = prepared
-            if single and offset is not None:
-                pose_offsets[pose] = tuple(offset)
-        else:
+        if assessment_pool is None:
             measured = _search_measurement(trial, recipe, state, worker_context, local_cache)
-        if cache is not None:
             offset = pose_offsets.get(pose)
+        else:
+            measured, offset, times = assessment_pool.submit(_assess_search_candidate, trial, recipe, state.data).result()
+            for name, elapsed in times.items():
+                count_event(name, elapsed)
+        if cache is not None:
             write_json_cache(cache, dict(identity=identity, measurement=measured, offset=offset,
                                          checksum=digest(key([measured, offset]).encode())), allow_nan=False)
-        return measured
+        return measured, offset
 
     part_volume = sum(control["volume_by_feature"].values())
 
@@ -1430,7 +1462,7 @@ def run_search(
                 if (replacement := {"allocation": adjusted}) not in families["mass-matched refinement"]:
                     families["mass-matched refinement"].append(replacement)
         if (_unsupported_flow(row, env, control) or _lost_component_evidence(control, row)
-                or _bridge_start_regression(bridge_control, row)):
+                or _bridge_start_regression(control, row)):
             return
         parents.append(row)
         parents.sort(key=lambda r: -r["score"])
@@ -1463,23 +1495,6 @@ def run_search(
     if compensation:
         repair_families["hole clearance"] = compensation
 
-    def construction(recipe):
-        def structural(settings):
-            return {k: v for k, v in settings.items()
-                    if not k.endswith(("_speed", "_acceleration"))
-                    and not k.startswith("machine_max_acceleration_")
-                    and k not in ("enable_height_slowdown", "slow_down_layer_time", "filament_max_volumetric_speed")}
-
-        original = dict(recipe, settings=recipe.get("settings", {}))
-        base = dict(original, settings=structural(original["settings"]))
-        if scoped := recipe.get("object_settings"):
-            placements = {oid: kept for oid, settings in scoped.items() if (kept := structural(settings))}
-            if placements:
-                base["object_settings"] = placements
-            else:
-                del base["object_settings"]
-        return key(base), base != original
-
     failure_clusters = Counter((r["construction"], r["failure_feature"]) for r in history if "failure_feature" in r)
     pose_clusters = Counter((r["recipe"].get("pose"), r["failure_feature"]) for r in history if "failure_feature" in r)
     redirects = saved.setdefault("geometry_redirects", [])
@@ -1488,7 +1503,7 @@ def run_search(
             _unsupported_flow(row, env, control) or _lost_component_evidence(control, row)
         ):
             return False
-        return bridge_control is None or _bridge_start_regression(bridge_control, row) in (None, "unmeasured bridge starts")
+        return _bridge_start_regression(control, row) in (None, "unmeasured bridge starts")
 
     def capacity_eligible(rows):
         return _capacity_eligible(control, rows)
@@ -1618,7 +1633,7 @@ def run_search(
                         parent_deposition_sha256=parent["deposition_sha256"])
         if repair_parent := extra.get("construction_repair"):
             row["construction_repair"] = {**repair_parent, "kind": recipe["repair"]["kind"]}
-        signature, _ = construction(recipe)
+        signature = _construction_key(recipe)
         if redirect := extra.get("geometry_repair"):
             redirects.append(redirect)
             row["geometry_repair"] = redirect
@@ -1647,31 +1662,31 @@ def run_search(
 
     assessment_pool = None
     if pool is not None:
+        worker_context["quality_geometry"] = run_stats.get()["geometry"].copy()
+        if not single:
+            worker_context["placement_reference"] = work / "placement-reference.pkl"
+            with worker_context["placement_reference"].open("wb") as stream:
+                pickle.dump((baseline, placement_stock, piece_error), stream, protocol=pickle.HIGHEST_PROTOCOL)
         assessment_pool = stack.enter_context(ProcessPoolExecutor(
             max_workers=min(args.jobs, budget), mp_context=multiprocessing.get_context("spawn"),
             initializer=_init_search_worker, initargs=(worker_context,)))
         stack.callback(cpu_pool.reset, cpu_pool.set(assessment_pool))
 
-    def slice_worker(data, sha, recipe):
+    def slice_worker(state, sha, recipe):
         stats = {"runtime": {}}
         token = run_stats.set(stats)
         process_token = slicer.slice_processes.set(processes)
         try:
             try:
-                result = slicer.slice_bytes(data, plate, before_fresh=fresh_receipt(sha).touch)
+                result = slicer.slice_bytes(state.data, plate, before_fresh=fresh_receipt(sha).touch)
             except ERRORS as exc:
                 result = exc
             prepared = None
-            if (assessment_pool is not None and not isinstance(result, Exception)
-                    and result.gcode_path and not slicer.slice_issues(result, control_warning)
-                    and not (result.folder / "yolo-evaluation.json").exists()):
+            if assessment_pool is not None and not isinstance(result, Exception):
                 try:
-                    prepared = assessment_pool.submit(_assess_search_candidate, result, recipe, data).result()
+                    prepared = evaluate(result, recipe, state)
                 except ERRORS as exc:
                     prepared = exc
-                else:
-                    for name, elapsed in prepared[2].items():
-                        count_event(name, elapsed)
             return result, stats["runtime"], prepared
         finally:
             slicer.slice_processes.reset(process_token)
@@ -1714,11 +1729,11 @@ def run_search(
                 fresh_receipt(sha).unlink(missing_ok=True)
                 continue
             seen.add(sha)
-            yield row, state, construction(row["recipe"])[0], lambda: (replace(trial, runs=int(spent)), {}, None)
+            yield row, state, _construction_key(row["recipe"]), lambda: (replace(trial, runs=int(spent)), {}, None)
         active = {}
         while active or (not search_stopped() and not publication_pending):
-            slots = budget - saved["used"] - (fresh_reserve if viable else 1)
-            width = args.jobs if pool is not None and viable else 1
+            slots = native_budget - saved["used"] - (fresh_reserve if viable else 1)
+            width = args.jobs + processes.max_slicers if pool is not None and viable else 1
             while not search_stopped() and not publication_pending and slots > 0 and len(active) < width:
                 tried = {key(r["recipe"]) for r in history}
                 pending = {key(prepared[0]["recipe"]) for prepared in active.values()}
@@ -1747,10 +1762,10 @@ def run_search(
                     saved["used"] += 1
                     _save_checkpoint(checkpoint, saved)
                     if pool is None:
-                        yield (*prepared, partial(slice_worker, state.data, row["sha256"], row["recipe"]))
+                        yield (*prepared, partial(slice_worker, state, row["sha256"], row["recipe"]))
                     else:
-                        active[pool.submit(slice_worker, state.data, row["sha256"], row["recipe"])] = prepared
-                slots = budget - saved["used"] - (fresh_reserve if viable else 1)
+                        active[pool.submit(slice_worker, state, row["sha256"], row["recipe"])] = prepared
+                slots = native_budget - saved["used"] - (fresh_reserve if viable else 1)
                 if serial and active:
                     break
             if not active:
@@ -1781,7 +1796,10 @@ def run_search(
             row["gcode_sha256"] = getattr(trial, "gcode_sha256", None)
             if isinstance(prepared, Exception):
                 raise prepared
-            row.update(evaluate(trial, recipe, state, prepared))
+            measured, pose_offset = prepared if prepared is not None else evaluate(trial, recipe, state)
+            if single and pose_offset is not None:
+                pose_offsets[recipe.get("pose")] = tuple(pose_offset)
+            row.update(measured)
             if note:
                 reference = by_sha(note.get("reference_sha256"), parent)
                 row["native_parent_timing"] = construction_search.compare_replay_time(parent, row)
@@ -1927,30 +1945,13 @@ def run_search(
     if pool is not None and not publication_pending:
         preview_order = sorted(shortlist_rows, key=lambda r: (-r["score"], r["grams"], r["sha256"]))
         for row in preview_order[:min(args.jobs, 4)]:
-            if row.get("geometry_checks") and not _bridge_start_regression(bridge_control, row):
+            if row.get("geometry_checks") and not _bridge_start_regression(control, row):
                 preview_futures[row["sha256"]] = pool.submit(preview_task, row)
     shortlisted = ([] if publication_pending
-                   else rank_finalists(shortlist_rows, replay_saved, progress=True, bridge_control=bridge_control))
+                   else rank_finalists(shortlist_rows, replay_saved, progress=True, bridge_control=control))
     _save_checkpoint(checkpoint, saved)
     order = [r for r, v in shortlisted if v["status"] in ("completed", "unavailable")]
 
-    # A rewrite may improve a weak native bridge, so keep one support-free slice.
-    if can_try_paths and control["feature_s"].get("Support", 0) > 0:
-        challenger = max(
-            (r for r in capacity_eligible(history) if r.get("score") and r.get("geometry_feasible") is not False
-            
-             and r.get("volume_by_feature", {}).get("Bridge") and r.get("feature_s", {}).get("Support", 0) == 0
-             and viable_parent(r)),
-            key=lambda r: r["score"], default=None,
-        )
-        if challenger:
-            representative = next((v["representative_sha256"] for r, v in shortlisted
-                                   if r is challenger and v["status"] == "equivalent_toolpath"), None)
-            if representative is not None:
-                challenger = next(r for r in order if r["sha256"] == representative)
-        if challenger and challenger not in order[:2]:
-            order = [r for r in order if r != challenger]
-            order.insert(1, challenger)
     order.insert(0, control)
     fresh_scores = saved.setdefault("fresh_scores", [])
     rejected_geometry = set(saved.get("rejected_geometry", []))
@@ -1988,8 +1989,7 @@ def run_search(
             raise ValueError("fresh slice does not identify the selected editable recipe")
         slicer.check_fresh_slice(verified, row)
         thermal_change = row is not control and thermal.native_settings_changed(project, state)
-        collect_paths = thermal_change or (baseline.config.get("print_sequence") == "by layer" and can_try_paths
-                         and not finalist_replays.get(state.sha256, {}).get("selected_pct"))
+        collect_paths = thermal_change
         if row is control and (control_trace is not None):
             slicer.read_verified_gcode(verified.gcode_path, control_sha, read=False)
             a, trace, parent_replay = baseline, control_trace, None
@@ -2030,12 +2030,11 @@ def run_search(
             saved["rejected_geometry"] = sorted(rejected_geometry)
             _save_checkpoint(checkpoint, saved)
             raise
-        return state, verified, a, trace, {**row, **fresh, "fresh_rescored": True, "geometry_checks": evidence}, parent_replay
+        return state, verified, a, trace, {**row, **fresh, "fresh_rescored": True, "geometry_checks": evidence}
 
     regional_strategies = (*path_strategies.REGIONAL_STRATEGIES, path_strategies.HOLE_INFILL)
     custom_trials = [dict(strategy=name, status="skipped", reason=path_skip)
                      for name in regional_strategies if path_skip]
-    attempted_parents, attempted_paths = defaultdict(dict), set()
 
     def variant_proposals(state, parent, base, paths, groups):
         pose = parent["recipe"].get("pose")
@@ -2062,26 +2061,17 @@ def run_search(
                                       reason=f"placement attribution unavailable: {exc}")
                                  for name in regional_strategies)
 
-    def variants(state, verified, parent, base_bytes, parent_replay):
+    def variants(state, verified, parent, base_bytes):
         from dataclasses import replace
 
         base_sha = digest(base_bytes)
-        if (identity := (base_sha, key(parent["recipe"]))) in attempted_paths:
-            return
-        attempted_paths.add(identity)
         (folder := work / "custom").mkdir(exist_ok=True)
         model, path = replace(verified, folder=folder, gcode_compressed=False), folder / f"plate_{plate}.gcode"
         path.write_bytes(base_bytes)
-        if parent_replay is not None:
-            with parent_replay[0].open("rb") as source:
-                if not inner_walls.same_motion_lines(source, base_bytes):
-                    parent_replay = None
-        if parent_replay is not None:
-            _, base, paths = parent_replay
-            count_event("custom_parent_replays_avoided")
-        else:
-            paths = []
-            base = analyze(path, track_deposition=True, path_trace=paths)
+        paths = []
+        base = analyze(path, track_deposition=True, path_trace=paths)
+        if base.config.get("print_sequence") != "by layer":
+            return
         if any(base.features[f] in PART for f in base.uncertain_extrusion_features):
             custom_trials.append(dict(status="rejected", strategy="regional replacements",
                                       parent_sha256=state.sha256, parent_gcode_sha256=base_sha,
@@ -2091,9 +2081,8 @@ def run_search(
         groups = list(deposition.runs(paths, lines))
         thermal_base = None
         for oid, space, name, propose in variant_proposals(state, parent, base, paths, groups):
-            attempts = attempted_parents[name, oid]
-            if state.sha256 in attempts or len(attempts) >= 2:
-                continue
+            if saved["used"] >= budget or saved.get("custom_used", 0) >= custom_reserve:
+                break
             custom_trials.append(trial := {
                 "strategy": name, "object_id": oid,
                 "parent_sha256": state.sha256, "parent_gcode_sha256": base_sha, "parent_score": parent["score"],
@@ -2101,8 +2090,12 @@ def run_search(
                 "parent_sections": parent["sections"], "parent_support_mm3": base.extrusion_volume("Support"),
             })
             try:
-                variant = propose()
-                attempts[state.sha256] = None
+                with timed("custom_proposal_s"):
+                    variant = propose()
+                saved["used"] += 1
+                saved["custom_used"] = saved.get("custom_used", 0) + 1
+                _save_checkpoint(checkpoint, saved)
+                print(f"  Experimental {saved['custom_used']}/{custom_reserve}: {name} on object {oid}", flush=True)
                 trial["parameters"] = variant.parameters
                 final, measured, a, sequence, changes = deposition.replay_variant(base_bytes, space, variant, path, model)
                 trial.update(changes)
@@ -2127,8 +2120,11 @@ def run_search(
                     above_nominal_s=metrics["above_nominal_commanded_s"], matched_mass=variant.equal_mass)
                 incumbent = printable[0] if printable else None
                 if incumbent is not None and child["score"] < incumbent["score"]:
-                    trial["thermal_screen"] = "below independently verified joint score"
-                    yield child, final, a, measured, trial
+                    trial["publication_screen"] = "below independently verified joint score"
+                    continue
+                if issue := (_unsupported_flow(child, env, control) or _lost_component_evidence(control, child)
+                             or _bridge_start_regression(control, child) or backing_issue(a, child)):
+                    trial.update(status="package rejected", reason=issue)
                     continue
                 if thermal_base is None:
                     thermal_base = thermal.history(base, paths, cooling_taus)
@@ -2141,23 +2137,18 @@ def run_search(
                 yield child, final, a, measured, trial
             except (*ERRORS, ImportError) as exc:
                 reason = str(exc)
-                repeated = state.sha256 in attempts and reason in attempts.values()
-                if state.sha256 in attempts:
-                    attempts[state.sha256] = reason
-                trial.update(status="rejected", reason=reason, **({"strategy_screen": "same failure on both attempted parents"} if repeated else {}))
+                trial.update(status="rejected", reason=reason)
 
     def replay_edited(state, verified, row, final, analysis, replay=None):
-        collect_paths = can_try_paths and analysis.config.get("print_sequence") == "by layer"
-        parent = None
-        if replay is None or collect_paths:
+        if replay is None:
             final_path = work / "verified-final.gcode"
             final_path.write_bytes(final)
-            replay, _, parent = finalist_analysis(final_path, collect_paths, fresh=False)
+            replay = analyze(final_path)
         if replay.object_spans != analysis.object_spans:
             raise ValueError("packaged feedrate edits changed object ownership")
         metrics = assess(verified, row["recipe"], state, replay)
         check_load_paths(row, metrics)
-        return metrics, parent
+        return metrics
 
     stage = work / "sliced.3mf"
 
@@ -2179,29 +2170,30 @@ def run_search(
 
     best_editable, retained = None, printable is not None
     path_rows = [printable[0]] if retained else []
-    stock_backing = None
+    backing_checks = {}
     stock_backing_key = control["deposition_sha256"], _first(baseline.config, "support_top_z_distance")
 
     @timed("solid_backing_s")
     def backing_issue(analysis, row):
-        nonlocal stock_backing
         key = row["deposition_sha256"], _first(analysis.config, "support_top_z_distance")
         if key == stock_backing_key:
             return None
-        if stock_backing is None:
-            stock_backing = quality.solid_backing(baseline)
-        return _solid_backing_regression(stock_backing, quality.solid_backing(analysis),
-                                         max(0.5, _first(baseline.config, "nozzle_diameter")))
+        if stock_backing_key not in backing_checks:
+            backing_checks[stock_backing_key] = quality.solid_backing(baseline)
+        stock = backing_checks[stock_backing_key]
+        tolerance = max(0.5, _first(baseline.config, "nozzle_diameter"))
+        if key not in backing_checks:
+            backing_checks[key] = quality.solid_backing(analysis, limits=tuple(span + tolerance for span in stock))
+        return _solid_backing_regression(stock, backing_checks[key], tolerance)
 
     @timed("publication_decision_s")
     def consider(candidate, data, analysis, material, state, verified, seconds, *,
                  edited, bridge_issue=None, variant_trial=None):
         nonlocal printable
         native_control = candidate["sha256"] == control["sha256"] and not edited and variant_trial is None
-        if not native_control:
+        if not native_control and variant_trial is None:
             if reason := (_unsupported_flow(candidate, env, control) or _lost_component_evidence(control, candidate)
-                          or (bridge_issue if variant_trial is None else
-                              _bridge_start_regression(control, candidate) or backing_issue(analysis, candidate))):
+                          or bridge_issue):
                 return reason
         incumbent = printable[0] if printable else None
         if incumbent is not None and _printable_rank(incumbent) >= _printable_rank(candidate):
@@ -2248,23 +2240,32 @@ def run_search(
     failed_finalists = set()
     proposals = chain(order, _finalist_alternates(shortlisted, failed_finalists))
     for proposal in (() if publication_pending else proposals):
-        row = proposal
-        if (retained and row is control) or (row is not control and saved["used"] >= budget):
+        if (retained and proposal is control) or (proposal is not control and saved["used"] >= native_budget):
             continue
+        # If stock is still the winner, give its best measured motion change the last
+        # fresh slice before spending every slot on constructions that lose backing.
+        if (proposal is not control and failed_finalists and printable and printable[0]["sha256"] == control["sha256"]
+                and (proposal is order[-1] or saved["used"] + 1 == native_budget)):
+            tried = failed_finalists | {f["sha256"] for f in fresh_scores}
+            fallback = _stock_motion_fallback(shortlist_rows, control, printable[0], tried)
+            if fallback is not None and fallback is not proposal:
+                print(f"  Trying {fallback['family']} on the stock construction after finalist rejection.", flush=True)
+                proposal = fallback
+        row = proposal
         failed = True
         try:
-            state, verified, a, trace, row, parent_replay = publishable(row)
+            state, verified, a, trace, row = publishable(row)
             native_bridge_issue = ((_bridge_start_regression(control, row) or backing_issue(a, row))
                                    if proposal is not control else None)
             if (not native_bridge_issue and not _lost_component_evidence(control, row)
                     and (best_editable is None or row["score"] > best_editable[0]["score"])):
                 best_editable = (row, state, verified)
-            native_row, native_parent, edit_rejection = row, parent_replay, None
+            native_row, edit_rejection = row, None
             try:
                 selected_replay = []
                 final, seconds, motion, edits = postprocess(state, verified, row, a, trace, selected_replay=selected_replay)
                 if edits:
-                    metrics, parent_replay = replay_edited(state, verified, row, final, a,
+                    metrics = replay_edited(state, verified, row, final, a,
                                                           next(iter(selected_replay), None))
                     if metrics["deposition_sha256"] != row["deposition_sha256"]:
                         raise ValueError("packaged feedrate edits changed deposition")
@@ -2287,7 +2288,7 @@ def run_search(
             if edit_rejection:
                 record_failure({"family": native_row["family"], "sha256": state.sha256,
                                 "reason": edit_rejection, "stage": "inner-wall edit"}, deduplicate=True)
-                final, row, parent_replay = verified.gcode_path.read_bytes(), native_row, native_parent
+                final, row = verified.gcode_path.read_bytes(), native_row
                 seconds, edits, motion = a.total_s, {}, {"reason": "native fallback", "edit_rejection": edit_rejection}
                 row, bridge_issue, issue = evaluate_publication(row, final, seconds, motion, False)
 
@@ -2300,24 +2301,37 @@ def run_search(
                 record_failure({"family": row["family"], "sha256": row["sha256"], "reason": issue}, deduplicate=True)
                 print(f"  Publication failed for {row['family']}: {issue}", flush=True)
             failed = bool(issue)
-            if can_try_paths and a.config.get("print_sequence") == "by layer":
-                for child, data, analysis, material, trial in variants(state, verified, row, final, parent_replay):
-                    try:
-                        if issue := consider(child, data, analysis, material, state, verified,
-                                             child["replay_s"], edited=True, variant_trial=trial):
-                            trial.update(status="package rejected", reason=issue)
-                        else:
-                            failed = False
-                    except ERRORS as exc:
-                        trial.update(status="package rejected", reason=str(exc))
-                        if isinstance(exc, OSError):
-                            record_failure({"family": child["toolpath_strategy"], "sha256": state.sha256,
-                                            "reason": str(exc), "stage": "toolpath variant"})
         except ERRORS as exc:
             record_failure({"family": row["family"], "sha256": row["sha256"], "reason": str(exc)}, deduplicate=True)
             print(f"  Publication failed for {row['family']}: {exc}", flush=True)
         if failed:
             failed_finalists.add(proposal["sha256"])
+    if can_try_paths and printable and not publication_pending and saved.get("custom_used", 0) < custom_reserve:
+        parent, state, verified = printable
+        if not parent.get("toolpath_strategy"):
+            try:
+                record = saved["printable"]["record"]
+                artifact = directory / f"{record['package_sha256']}.gcode.3mf"
+                with zipfile.ZipFile(artifact) as archive:
+                    final = archive.read(sliced_package.PLATE_GCODE)
+                if digest(final) != record["final_gcode_sha256"]:
+                    raise ValueError("experimental parent differs from verified package")
+                print("  Checking experimental toolpaths for the verified winner...", flush=True)
+                with timed("experimental_toolpaths_s"):
+                    for child, data, analysis, material, trial in variants(state, verified, parent, final):
+                        try:
+                            if issue := consider(child, data, analysis, material, state, verified,
+                                                 child["replay_s"], edited=True, variant_trial=trial):
+                                trial.update(status="package rejected", reason=issue)
+                        except ERRORS as exc:
+                            trial.update(status="package rejected", reason=str(exc))
+                            if isinstance(exc, OSError):
+                                record_failure({"family": child["toolpath_strategy"], "sha256": state.sha256,
+                                                "reason": str(exc), "stage": "toolpath variant"})
+            except ERRORS as exc:
+                record_failure({"family": parent["family"], "sha256": state.sha256,
+                                "reason": str(exc), "stage": "experimental toolpaths"})
+                print(f"  Experimental toolpaths failed: {exc}", flush=True)
     best_editable = printable or best_editable
     if not best_editable:
         best_editable = ({**control, "editable_fallback": "original project, printable verification failed"}, project, result)
@@ -2384,7 +2398,6 @@ def run_search(
         stage_seconds={k: v for k, v in rt.items() if k.endswith("_s")},
         evaluation_cache_hits=rt.get("evaluation_cache_hits", 0), quality_cache_hits=rt.get("geometry_hits", 0),
         finalist_replays_avoided=rt.get("finalist_replays_avoided", 0),
-        custom_parent_replays_avoided=rt.get("custom_parent_replays_avoided", 0),
         distinct_candidate_evaluations=len(saved.get("slice_folders", {})),
         structural_cache_hits=rt.get("structural_cache_hits", 0),
         geometry_verdict_cache_hits=rt.get("geometry_verdict_cache_hits", 0),
@@ -2421,7 +2434,8 @@ def run_search(
         geometry_failure_clusters=[dict(construction=c, feature=f, count=n) for (c, f), n in failure_clusters.items()],
         geometry_redirects=redirects,
         geometry_deferred_trials=sum(r.get("reason", "").startswith("deferred timing-only") for r in history),
-        fastest_viable_alternatives=fastest_viable, toolpath_variants=custom_trials, custom_parent_quota=2,
+        fastest_viable_alternatives=fastest_viable, toolpath_variants=custom_trials, custom_parent_quota=1,
+        custom_evaluations=saved.get("custom_used", 0), custom_evaluation_budget=custom_reserve,
         matched_cooling_runs=cooling_runs, cooling_time_constants_s=cooling_taus,
         reinforcement_field=field or {"unavailable": field_failure},
         trials=history, publication_failures=failures, sliced_package=accepted or {"status": "skipped"},

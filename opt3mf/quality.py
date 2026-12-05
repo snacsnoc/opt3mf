@@ -21,7 +21,7 @@ except ImportError:
 if not cython.compiled:
     from math import floor as _cell_index
 
-VERSION = 16
+VERSION = 17
 CELL, SAMPLE, REACH, OVERHANG, SLOPED, TOP_DEPTH, TOP_THIN_SHARE, VERTICAL = 1.0, 2.0, 3.0, 0.25, 0.1, 3.0, 0.10, 0.005
 ACROSS = (-0.4, -0.2, 0.0, 0.2, 0.4)
 WALLS = ("Outer wall", "Overhang wall")
@@ -91,21 +91,23 @@ def structural_volumes(gcode) -> dict[str, float]:
 
 
 class _Grid:
-    __slots__ = ("cells", "a", "radius", "widths")
+    __slots__ = ("cells", "a", "radius", "widths", "x0", "y0", "x1", "y1")
 
     def __init__(self, a, segs, *, deposited=False):
         self.a, self.cells, self.widths, self.radius = a, {}, ({} if deposited else None), 0.0
+        self.x0, self.y0, self.x1, self.y1 = a.x0, a.y0, a.x1, a.y1
         for i in segs:
             self.add(i)
 
     def add(self, i: int) -> None:
         size = CELL
         a, cells = self.a, self.cells
+        x0s, y0s, x1s, y1s = self.x0, self.y0, self.x1, self.y1
         width = a.width[i]
         if self.widths is not None:
             width = self.widths[i] = extrusion_width(a, i)
         self.radius = max(self.radius, width / 2)
-        x0, y0, x1, y1 = a.x0[i], a.y0[i], a.x1[i], a.y1[i]
+        x0, y0, x1, y1 = x0s[i], y0s[i], x1s[i], y1s[i]
         cx0, cx1 = _cell_index(min(x0, x1) / size), _cell_index(max(x0, x1) / size)
         cy0, cy1 = _cell_index(min(y0, y1) / size), _cell_index(max(y0, y1) / size)
         if cx0 == cx1 or cy0 == cy1 or (cx1 - cx0 + 1) * (cy1 - cy0 + 1) <= 4:
@@ -125,7 +127,7 @@ class _Grid:
 
     def nearest(self, px: float, py: float, reach: float):
         size = CELL
-        a, cells = self.a, self.cells
+        x0s, y0s, x1s, y1s, cells = self.x0, self.y0, self.x1, self.y1, self.cells
         cx, cy = _cell_index(px / size), _cell_index(py / size)
         edge = min(px - cx * size, (cx + 1) * size - px, py - cy * size, (cy + 1) * size - py)
         best, bx, by = math.inf, 0.0, 0.0
@@ -135,8 +137,8 @@ class _Grid:
             for dx in range(-r, r + 1):
                 for dy in ((-r, r) if abs(dx) != r else range(-r, r + 1)):
                     for i in cells.get((cx + dx, cy + dy), ()):
-                        x0, y0 = a.x0[i], a.y0[i]
-                        vx, vy = a.x1[i] - x0, a.y1[i] - y0
+                        x0, y0 = x0s[i], y0s[i]
+                        vx, vy = x1s[i] - x0, y1s[i] - y0
                         l2 = vx * vx + vy * vy
                         t = 0.0 if l2 == 0 else ((px - x0) * vx + (py - y0) * vy) / l2
                         t = 0.0 if t < 0 else 1.0 if t > 1 else t
@@ -148,13 +150,13 @@ class _Grid:
 
     def within(self, px: float, py: float, r: float) -> bool:
         size = CELL
-        a, cells = self.a, self.cells
+        x0s, y0s, x1s, y1s, cells = self.x0, self.y0, self.x1, self.y1, self.cells
         r2 = r * r
         for cx in range(_cell_index((px - r) / size), _cell_index((px + r) / size) + 1):
             for cy in range(_cell_index((py - r) / size), _cell_index((py + r) / size) + 1):
                 for i in cells.get((cx, cy), ()):
-                    x0, y0 = a.x0[i], a.y0[i]
-                    vx, vy = a.x1[i] - x0, a.y1[i] - y0
+                    x0, y0 = x0s[i], y0s[i]
+                    vx, vy = x1s[i] - x0, y1s[i] - y0
                     l2 = vx * vx + vy * vy
                     t = 0.0 if l2 == 0 else ((px - x0) * vx + (py - y0) * vy) / l2
                     t = 0.0 if t < 0 else 1.0 if t > 1 else t
@@ -165,12 +167,12 @@ class _Grid:
 
     def occupied(self, px: float, py: float, overlap: float = 0.0) -> bool:
         size = CELL
-        a, radius = self.a, self.radius + overlap
+        a, x0s, y0s, x1s, y1s, radius = self.a, self.x0, self.y0, self.x1, self.y1, self.radius + overlap
         for cx in range(_cell_index((px - radius) / size), _cell_index((px + radius) / size) + 1):
             for cy in range(_cell_index((py - radius) / size), _cell_index((py + radius) / size) + 1):
                 for i in self.cells.get((cx, cy), ()):
                     half_width = (a.width[i] if self.widths is None else self.widths[i]) / 2
-                    if half_width > 0 and _point_segment(px, py, a.x0[i], a.y0[i], a.x1[i], a.y1[i]) <= half_width + overlap:
+                    if half_width > 0 and _point_segment(px, py, x0s[i], y0s[i], x1s[i], y1s[i]) <= half_width + overlap:
                         return True
         return False
 
@@ -185,8 +187,8 @@ def _road_samples(a, i):
     return length, n, ((x0 + dx * (s + 0.5) / n, y0 + dy * (s + 0.5) / n) for s in range(n))
 
 
-def solid_backing(a):
-    """Longest unbacked run in ordinary solid roads and in anchored bridges, in mm."""
+def solid_backing(a, *, limits=None):
+    """Measure unbacked runs, stopping once either publication limit is exceeded."""
     solid = set(SOLID)
     part, supports, targets = defaultdict(list), defaultdict(list), defaultdict(list)
     gap = max(0.0, _first(a.config, "support_top_z_distance"))
@@ -260,10 +262,14 @@ def solid_backing(a):
                     span = 0 if backed(k, x, y) else span + 1
                     worst = max(worst, span)
                 longest[bridge] = max(longest[bridge], worst * step)
+                if limits is not None and longest[bridge] > limits[bridge]:
+                    break
             # A road can back its neighbors only after its own backing is established.
             if bridge or not worst:
                 for k in run:
                     lateral.add(k)
+        if limits is not None and any(length > limit for length, limit in zip(longest, limits)):
+            break
     return tuple(longest)
 
 
@@ -442,8 +448,8 @@ def measure(a, trace=None, *, shell_depth_mm: float = TOP_DEPTH, classification=
         below, below2 = (walls_below[L - 1] if L >= 3 else None), (walls_below[L - 2] if L >= 4 else None)
         keys_here, bridge_exposure = set(), {}
         if any(a.feat[i] in bridge_f for i in segs):
-            earlier = _Grid(a, [])
-            lower = previous_printed if previous_printed is not None else _Grid(a, by_layer[L - 1])
+            earlier = _Grid(a, [], deposited=True)
+            lower = previous_printed if previous_printed is not None else _Grid(a, by_layer[L - 1], deposited=True)
             anchored = lambda x, y: lower.occupied(x, y) or earlier.occupied(x, y)
             j = 0
             while j < len(segs):
@@ -463,8 +469,8 @@ def measure(a, trace=None, *, shell_depth_mm: float = TOP_DEPTH, classification=
                         end += seg_len; pieces.append((k, end, seg_len))
                     u, v = a.x1[k], a.y1[k]; j += 1
                 # The end of a bridge bead can overlap the layer below even if its center misses.
-                start_supported = lower.occupied(x, y, a.width[i] / 2) or earlier.occupied(x, y)
-                end_supported = lower.occupied(u, v, a.width[segs[j - 1]] / 2) or earlier.occupied(u, v)
+                start_supported = lower.occupied(x, y, extrusion_width(a, i) / 2) or earlier.occupied(x, y)
+                end_supported = lower.occupied(u, v, extrusion_width(a, segs[j - 1]) / 2) or earlier.occupied(u, v)
                 label = "on_bed" if L == 1 else anchor_labels[start_supported * 2 + end_supported]
                 bridge_anchors[label]["paths"] += 1; bridge_anchors[label]["mm"] += length
                 if not length:
