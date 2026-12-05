@@ -121,14 +121,7 @@ def cmd_optimize(args: argparse.Namespace) -> int:
     jobs = args.jobs
     if args.yolo:
         from .yolo import optimize
-        if jobs == 1:
-            return optimize(args)
-        with ProcessPoolExecutor(max_workers=jobs, mp_context=multiprocessing.get_context("spawn")) as workers:
-            token = cpu_pool.set(workers)
-            try:
-                return optimize(args)
-            finally:
-                cpu_pool.reset(token)
+        return optimize(args)
     from . import optimize as ordinary
 
     args.goal = args.goal or "balanced"
