@@ -322,7 +322,7 @@ def _placement_measurement(view, cases, pose, shift, depth, need_sections, need_
 
 def comparison(project, input_sha, plate, baseline, depth, *, quality_only=False, capacity_floor=0.995,
                quality_floor=92, verify_mesh=False, geometry_check=None, measure_only=False, defer_baseline=False,
-               baseline_memo=None, translated=False, defer_baseline_geometry=False):
+               baseline_memo=None, translated=False, defer_baseline_geometry=False, diagnose_bottom=False):
     stock = {} if baseline_memo is None else baseline_memo.setdefault((project, baseline, plate, depth), {})
     meshes = stock["meshes"] if "meshes" in stock else stock.setdefault("meshes", placements(project, plate))
     declaration = project.path.with_suffix(".loads.json")
@@ -443,7 +443,7 @@ def comparison(project, input_sha, plate, baseline, depth, *, quality_only=False
         quality_evidence = {}
         for oid, (_, quality, view, offset, sig) in pieces.items():
             _, base_q, stock_view, stock_offset, stock_sig = reference[oid]
-            check_bottom = verify_mesh and rotation is None and minimums[oid]["bottom"] > 0
+            check_bottom = (verify_mesh or diagnose_bottom) and rotation is None and minimums[oid]["bottom"] > 0
             failure = shell_regression({"top": base_q.get("top")} if check_bottom else base_q, quality, minimums[oid])
             defect = None
             if check_bottom and sig != stock_sig:

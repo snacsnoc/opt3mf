@@ -660,7 +660,7 @@ def _placement_comparison(project, input_sha, plate, baseline, objects):
 
     settings = {obj["id"]: project.settings_snapshot(obj["id"]) for obj in objects}
     compare, _ = comparison(project, input_sha, plate, baseline, quality.shell_sampling_depth(settings),
-                            measure_only=True, defer_baseline=True)
+                            measure_only=True, defer_baseline=True, diagnose_bottom=True)
     return compare
 
 

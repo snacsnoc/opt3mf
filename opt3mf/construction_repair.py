@@ -174,8 +174,7 @@ def proposals(project, plate, evidence, floor, *, prior=None, parent=None):
     if gaps and len(gaps) == len(defects) and project.has_key("infill_wall_overlap"):
         if any("infill_wall_overlap" in parent.object_overrides(oid) for oid in gaps):
             return
-        # Sample two increases below a full road width of overlap.
-        for fraction in (1 / 3, 2 / 3):
+        for fraction in (1 / 5, 1 / 3, 2 / 3):
             options = {}
             for oid, gap in gaps.items():
                 settings = parent.settings_snapshot(oid)
@@ -183,7 +182,10 @@ def proposals(project, plate, evidence, floor, *, prior=None, parent=None):
                 if not 0 <= overlap < 90:
                     break
                 lower, upper = gap["range_mm"]
-                options[oid] = [lower, upper, f"{round(overlap + fraction * (90 - overlap))}%"]
+                value = round(overlap + fraction * (90 - overlap))
+                if value <= overlap:
+                    break
+                options[oid] = [lower, upper, f"{value}%"]
             if len(options) == len(gaps):
                 yield {"kind": "wall/infill coverage gap", "overlap": options}
         return
