@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from opt3mf import deposition
+from opt3mf import deposition, quality
 from opt3mf.gcode import analyze, deposition_digest
 from tests.placement_fixture import box_triangles
 
@@ -53,6 +53,27 @@ class DepositionTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "plate_1.gcode"
         self.mesh = box_triangles(18, 18, 2)
+
+    def test_bridge_start_overlaps_wall_below(self):
+        header = GCODE.split(b"; CHANGE_LAYER")[0]
+        for x, unsupported in ((5.3, 0), (5.6, 1)):
+            self.path.write_bytes(header + f"""; CHANGE_LAYER
+; Z_HEIGHT: 0.2
+; LAYER_HEIGHT: 0.2
+; FEATURE: Inner wall
+; LINE_WIDTH: 0.4
+G1 X5 Y2 Z0.2 F1200
+G1 X5 Y8 E.2
+; CHANGE_LAYER
+; Z_HEIGHT: 0.4
+; FEATURE: Bridge
+; LINE_WIDTH: 0.4
+G1 X{x} Y5 Z0.4
+G1 X12 Y5 E.2
+""".encode())
+            anchors = quality.measure(analyze(self.path))["air"]["bridge_anchors"]
+            self.assertEqual(anchors["neither_end"]["paths"], unsupported)
+            self.assertEqual(anchors["unsupported_end"]["paths"], 1 - unsupported)
 
     def prepare(self, raw=GCODE):
         self.path.write_bytes(raw)

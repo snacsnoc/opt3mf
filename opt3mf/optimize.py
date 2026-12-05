@@ -421,6 +421,7 @@ def _evaluate_candidate(
     retain_replay=None,
     shell_probe=None,
     fast_raster_probe=None,
+    log_prefix="",
 ) -> dict | None:
     def reject(reason):
         if bead_trial is not None:
@@ -557,7 +558,7 @@ def _evaluate_candidate(
     quality = (f"q_idx={metrics['quality_index']} q_worst={metrics['quality_worst']}"
                if quality_comparable else "bridge and overhang gate passed")
     capacity = metrics.get("deposited_capacity_pct")
-    print(f"  time={metrics['time_s']:.1f}s grams={metrics['grams']:.1f}g {quality} stiff={metrics['stiffness_pct']}%"
+    print(f"  {log_prefix}time={metrics['time_s']:.1f}s grams={metrics['grams']:.1f}g {quality} stiff={metrics['stiffness_pct']}%"
           f"{f' deposited_capacity={capacity:.2f}%' if capacity is not None else ''}")
     return metrics
 
@@ -2639,7 +2640,8 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
             metrics, fresh_beads = assess_record(
                 verified, candidate_project, winner, piece=piece_winner, check_flow=winner is not baseline,
                 include_capacity=goal in orientation_goals or "deposited_capacity_pct" in floors,
-                layout=winner["source"] == "plate layout", analysis=analysis, summary=summary)
+                layout=winner["source"] == "plate layout", analysis=analysis, summary=summary,
+                log_prefix="Fresh slice (Studio): ")
             if metrics is not None and winner is baseline:
                 metrics["stiffness_pct"] = baseline["stiffness_pct"]
             if metrics is not None and local_target is not None and not protected_placements_unchanged(
@@ -2743,7 +2745,8 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
                 digest = sha256_bytes(final)
                 result = replace(result, total_s=replay.total_s, gcode_sha256=digest)
                 measured, _ = assess_record(result, state, winner, piece=bool(winner.get("piece_trial")),
-                                            layout=winner["source"] == "plate layout", analysis=replay)
+                                            layout=winner["source"] == "plate layout", analysis=replay,
+                                            log_prefix="Experimental toolpath (replay): ")
                 if measured is None:
                     raise ValueError("rewrite failed goal measurements")
                 after = measured.get("deposited_capacity") or {}

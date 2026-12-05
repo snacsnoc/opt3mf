@@ -21,7 +21,7 @@ except ImportError:
 if not cython.compiled:
     from math import floor as _cell_index
 
-VERSION = 15
+VERSION = 16
 CELL, SAMPLE, REACH, OVERHANG, SLOPED, TOP_DEPTH, TOP_THIN_SHARE, VERTICAL = 1.0, 2.0, 3.0, 0.25, 0.1, 3.0, 0.10, 0.005
 ACROSS = (-0.4, -0.2, 0.0, 0.2, 0.4)
 WALLS = ("Outer wall", "Overhang wall")
@@ -462,7 +462,10 @@ def measure(a, trace=None, *, shell_depth_mm: float = TOP_DEPTH, classification=
                     if seg_len:
                         end += seg_len; pieces.append((k, end, seg_len))
                     u, v = a.x1[k], a.y1[k]; j += 1
-                label = "on_bed" if L == 1 else anchor_labels[anchored(x, y) * 2 + anchored(u, v)]
+                # The end of a bridge bead can overlap the layer below even if its center misses.
+                start_supported = lower.occupied(x, y, a.width[i] / 2) or earlier.occupied(x, y)
+                end_supported = lower.occupied(u, v, a.width[segs[j - 1]] / 2) or earlier.occupied(u, v)
+                label = "on_bed" if L == 1 else anchor_labels[start_supported * 2 + end_supported]
                 bridge_anchors[label]["paths"] += 1; bridge_anchors[label]["mm"] += length
                 if not length:
                     continue
