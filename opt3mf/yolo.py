@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import math
+import multiprocessing
 import os
 import re
 import shutil
@@ -16,7 +17,7 @@ import tempfile
 import zipfile
 import zlib
 from collections import Counter, OrderedDict, defaultdict
-from concurrent.futures import FIRST_COMPLETED, wait
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 from functools import partial
@@ -654,6 +655,15 @@ def _finalist_alternates(shortlisted, failed):
             yield row
 
 
+def _placement_comparison(project, input_sha, plate, baseline, objects):
+    from .piece_capacity import comparison
+
+    settings = {obj["id"]: project.settings_snapshot(obj["id"]) for obj in objects}
+    compare, _ = comparison(project, input_sha, plate, baseline, quality.shell_sampling_depth(settings),
+                            measure_only=True, defer_baseline=True)
+    return compare
+
+
 def placement_evidence(compare, unavailable, state, analysis):
     try:
         if compare is None:
@@ -818,7 +828,7 @@ def optimize(args):
             return run_search(
                 project, input_sha, info, budget, output, directory, Path(scratch), paired_work,
                 cases, origin, single, machine, entries, logs, rotations, sections, selected, args,
-                backend=backend, input_target=input_target, components=components, pool=pool, processes=processes,
+                backend=backend, input_target=input_target, components=components, pool=pool, processes=processes, stack=stack,
                 stop_requested=lambda: stop_requested,
             )
         finally:
@@ -862,10 +872,102 @@ def _preview_analysis(path):
     return analyze(path, wall_trace=trace, track_deposition=True), trace
 
 
+@timed("geometry_verdict_s")
+def _geometry_verdict(project, state, plate, analysis, fingerprint, cache, baseline_openings):
+    identity = mesh_identity(state, plate, cache["model_ids"])
+    signature = verification_signature(state, plate, analysis, identity, fingerprint)
+    if signature not in cache["geometry"]:
+        try:
+            if cache["mesh"].get("identity") != identity:
+                cache["mesh"].clear()
+                cache["mesh"]["identity"] = identity
+            evidence = check_geometry(state, plate, analysis, mesh_cache=cache["mesh"],
+                                      baseline_openings=None if state.sha256 == project.sha256 else baseline_openings)
+            if state.sha256 == project.sha256:
+                baseline_openings[:] = evidence.get("baseline_opening_deviations", [])
+            cache["geometry"][signature] = evidence
+        except ValueError as exc:
+            cache["geometry"][signature] = (type(exc), str(exc), getattr(exc, "feature", None))
+    else:
+        count_event("geometry_verdict_cache_hits")
+    if isinstance(verdict := cache["geometry"][signature], tuple):
+        error, message, feature = verdict
+        raise (error(message, feature) if issubclass(error, GeometryFailure) else error(message))
+    return verdict
+
+
+@timed("candidate_assessment_s")
+def _measure_deposition(result, recipe, state, analysis, fingerprint, context, cache):
+    pose = recipe.get("pose")
+    oid, rotation = context["rotations"][pose][:2] if pose is not None else (None, IDENTITY)
+    offset = (0, 0, 0)
+    if context["single"]:
+        if pose not in cache["offsets"]:
+            cache["offsets"][pose] = placement_offset(
+                state if pose is not None else cache["project"], context["plate"], analysis,
+                oid=oid, rotation=rotation if pose is not None else None, mesh=context["mesh"])
+        offset = cache["offsets"][pose]
+    measured = observations(result, analysis, context["cases"], rotation, context["single"], context["env"],
+                            offset, cache["sections"], fingerprint=fingerprint, components=context["components"])
+    if not context["single"]:
+        if cache["baseline"] is None:
+            cache["baseline"] = analyze(context["baseline_path"])
+            try:
+                cache["piece_compare"] = _placement_comparison(
+                    cache["project"], context["input_sha"], context["plate"], cache["baseline"], cache["project"].objects_on_plate(context["plate"]))
+            except ValueError as exc:
+                cache["piece_error"] = str(exc)
+        measured.update(placement_evidence(cache["piece_compare"], cache["piece_error"], state, analysis))
+    return measured
+
+
+def _search_measurement(result, recipe, state, context, cache):
+    analysis = analyze(result.gcode_path)
+    fingerprint = deposition_digest(analysis)
+    try:
+        evidence = _geometry_verdict(cache["project"], state, context["plate"], analysis, fingerprint, cache, cache["openings"])
+    except ValueError as exc:
+        return dict(time_s=result.total_s, replay_s=analysis.total_s, grams=result.grams, tolerance_s=result.tolerance_s,
+                    feature_motion=analysis.feature_motion, deposition_sha256=fingerprint, geometry_feasible=False,
+                    early_geometry_rejection=str(exc), geometry_failure_type=type(exc).__name__, geometry_failure=getattr(exc, "feature", None))
+    measured = _measure_deposition(result, recipe, state, analysis, fingerprint, context, cache)
+    measured.update(geometry_feasible=True, geometry_checks=evidence)
+    if len(recipe) == 1 and (alloc := recipe.get("allocation")) and "cold" in alloc["densities"]:
+        if cache["baseline"] is None:
+            cache["baseline"] = analyze(context["baseline_path"])
+        if None not in cache["offsets"]:
+            cache["offsets"][None] = placement_offset(cache["project"], context["plate"], cache["baseline"])
+        measured["redistribution"] = reinforcement.redistribution(cache["baseline"], analysis, alloc, cache["offsets"][None])
+    return measured
+
+
+_search_worker = {}
+
+
+def _init_search_worker(context):
+    project = Project(context["path"], data=context["project"])
+    _search_worker.update(context=context, project=project, geometry={}, model_ids={}, mesh={}, offsets={}, sections={},
+                          baseline=None, piece_compare=None, piece_error=None, openings=list(context["baseline_openings"]))
+    _search_worker["quality_cache"] = OrderedDict()
+
+
+def _assess_search_candidate(result, recipe, data):
+    cache = _search_worker
+    context, project = cache["context"], cache["project"]
+    times = {}
+    token = run_stats.set({"runtime": times, "geometry": cache["quality_cache"]})
+    try:
+        with timed("search_evaluation_s"):
+            measured = _search_measurement(result, recipe, Project(project.path, data=data), context, cache)
+        return measured, cache["offsets"].get(recipe.get("pose")), times
+    finally:
+        run_stats.reset(token)
+
+
 def run_search(
     project, input_sha, info, budget, output, directory, work, paired_work,
     cases, origin, single, machine, entries, logs, rotations, sections, selected, args,
-    *, backend, input_target, components=None, pool=None, processes=None, stop_requested=lambda: False,
+    *, backend, input_target, stack, components=None, pool=None, processes=None, stop_requested=lambda: False,
 ):
     plate = args.plate
     rotated_pose = _rotation_lookup(project, plate, rotations)
@@ -920,27 +1022,6 @@ def run_search(
         )
         set_yield(row, matching, hashes, plate, gcode_sha, native=native)
 
-    pose_offsets, section_cache = {}, {}
-
-    @timed("candidate_assessment_s")
-    def assess(result, recipe, state, analysis, *, fingerprint=None):
-        if issues := slicer.slice_issues(result, control_warning):
-            raise ValueError("; ".join(issues))
-        pose = recipe.get("pose")
-        rotation = rotations[pose][1] if pose is not None else IDENTITY
-        if not single:
-            measured = observations(result, analysis, cases, rotation, single, env, (0, 0, 0), fingerprint=fingerprint)
-            measured.update(placement_evidence(piece_compare, piece_error, state, analysis))
-            return measured
-        if pose not in pose_offsets:
-            pose_offsets[pose] = placement_offset(
-                state if pose is not None else project, plate, analysis,
-                oid=rotations[pose][0] if pose is not None else None,
-                rotation=rotation if pose is not None else None, mesh=selected_mesh,
-            )
-        return observations(result, analysis, cases, rotation, single, env, pose_offsets[pose],
-                            section_cache, fingerprint=fingerprint, components=components)
-
     control_dir = directory / "control"
     control_dir.mkdir(exist_ok=True)
     result = None
@@ -984,47 +1065,33 @@ def run_search(
     env["filament_max_volumetric_speed"] = baseline.config.get("filament_max_volumetric_speed", "")
     env["multi_filament"] = len(info["filaments"]) > 1 or len(result.filament_g) > 1
     control_warning = result.warning
-    geometry_verdicts, model_ids, mesh_cache = {}, {}, {}
+    model_ids, pose_offsets = {}, {}
     baseline_openings = list(saved.get("control_geometry", {}).get("baseline_opening_deviations", []))
 
-    @timed("geometry_verdict_s")
     def geometry_verdict(state, analysis, fingerprint):
-        identity = mesh_identity(state, plate, model_ids)
-        signature = verification_signature(state, plate, analysis, identity, fingerprint)
-        if signature not in geometry_verdicts:
-            try:
-                if mesh_cache.get("identity") != identity:
-                    mesh_cache.clear()
-                    mesh_cache["identity"] = identity
-                evidence = check_geometry(state, plate, analysis, mesh_cache=mesh_cache,
-                                          baseline_openings=None if state.sha256 == project.sha256 else baseline_openings)
-                if state.sha256 == project.sha256:
-                    baseline_openings[:] = evidence.get("baseline_opening_deviations", [])
-                geometry_verdicts[signature] = evidence
-            except ValueError as exc:
-                geometry_verdicts[signature] = (type(exc), str(exc), getattr(exc, "feature", None))
-        else:
-            count_event("geometry_verdict_cache_hits")
-        if isinstance(verdict := geometry_verdicts[signature], tuple):
-            error, message, feature = verdict
-            raise (error(message, feature) if issubclass(error, GeometryFailure) else error(message))
-        return verdict
+        return _geometry_verdict(project, state, plate, analysis, fingerprint, local_cache, baseline_openings)
 
-    objects = project.objects_on_plate(plate)
     piece_compare, piece_error = None, None
     if not single:
+        objects = project.objects_on_plate(plate)
         print(f"  Measuring the control's geometry and quality for {len(objects)} placements...", flush=True)
-        from .piece_capacity import comparison
-
         try:
-            depth = quality.shell_sampling_depth({obj["id"]: project.settings_snapshot(obj["id"]) for obj in objects})
-            piece_compare, _ = comparison(
-                project, input_sha, plate, baseline, depth, measure_only=True,
-                defer_baseline=True, defer_baseline_geometry=True,
-                geometry_check=lambda state, _, a: geometry_verdict(state, a, deposition_digest(a)))
+            piece_compare = _placement_comparison(project, input_sha, plate, baseline, objects)
         except ValueError as exc:
             piece_error = str(exc)
             print(f"  Per-placement capacity unavailable: {exc}", flush=True)
+    worker_context = dict(path=project.path, project=project.data,
+                          input_sha=input_sha, plate=plate, cases=cases, single=single, env=env,
+                          rotations=rotations, mesh=selected_mesh, components=components,
+                          baseline_path=result.gcode_path, baseline_openings=baseline_openings)
+    local_cache = dict(project=project, baseline=baseline, offsets=pose_offsets, sections={}, model_ids=model_ids,
+                       mesh={}, geometry={}, openings=baseline_openings, piece_compare=piece_compare, piece_error=piece_error)
+
+    def assess(result, recipe, state, analysis, *, fingerprint=None):
+        if issues := slicer.slice_issues(result, control_warning):
+            raise ValueError("; ".join(issues))
+        return _measure_deposition(result, recipe, state, analysis, fingerprint, worker_context, local_cache)
+
     print("  Measuring control toolpath quality and objective metrics...", flush=True)
     control_measurements = assess(result, {}, project, baseline)
     control = dict(control_measurements)
@@ -1211,7 +1278,9 @@ def run_search(
     ]).encode())
 
     @timed("search_evaluation_s")
-    def evaluate(trial, recipe, state, analysis=None):
+    def evaluate(trial, recipe, state, prepared=None):
+        if issues := slicer.slice_issues(trial, control_warning):
+            raise ValueError("; ".join(issues))
         pose, gcode_sha, cache = recipe.get("pose"), getattr(trial, "gcode_sha256", None), None
         if gcode_sha and trial.folder and trial.folder.parent == slicer.SLICES_DIR:
             identity = digest(key([assessment_context, state.sha256, gcode_sha, recipe, trial.version,
@@ -1235,20 +1304,12 @@ def run_search(
 
             if (cached := read_json_cache(cache, parse_cached, hit_event="evaluation_cache_hits")) is not None:
                 return cached
-        if analysis is None:
-            analysis = analyze(trial.gcode_path)
-        fingerprint = deposition_digest(analysis)
-        try:
-            evidence = geometry_verdict(state, analysis, fingerprint)
-        except ValueError as exc:
-            measured = dict(time_s=trial.total_s, replay_s=analysis.total_s, grams=trial.grams,
-                            tolerance_s=trial.tolerance_s, feature_motion=analysis.feature_motion,
-                            deposition_sha256=fingerprint, geometry_feasible=False, early_geometry_rejection=str(exc),
-                            geometry_failure_type=type(exc).__name__, geometry_failure=getattr(exc, "feature", None))
+        if prepared is not None:
+            measured, offset, _ = prepared
+            if single and offset is not None:
+                pose_offsets[pose] = tuple(offset)
         else:
-            measured = {**assess(trial, recipe, state, analysis, fingerprint=fingerprint), "geometry_feasible": True, "geometry_checks": evidence}
-            if len(recipe) == 1 and (alloc := recipe.get("allocation")) and "cold" in alloc["densities"]:
-                measured["redistribution"] = reinforcement.redistribution(baseline, analysis, alloc, pose_offsets[None])
+            measured = _search_measurement(trial, recipe, state, worker_context, local_cache)
         if cache is not None:
             offset = pose_offsets.get(pose)
             write_json_cache(cache, dict(identity=identity, measurement=measured, offset=offset,
@@ -1584,9 +1645,14 @@ def run_search(
     def fresh_receipt(sha):
         return directory / f"{sha}.slice-started"
 
-    assessment_pool = cpu_pool.get()
+    assessment_pool = None
+    if pool is not None:
+        assessment_pool = stack.enter_context(ProcessPoolExecutor(
+            max_workers=min(args.jobs, budget), mp_context=multiprocessing.get_context("spawn"),
+            initializer=_init_search_worker, initargs=(worker_context,)))
+        stack.callback(cpu_pool.reset, cpu_pool.set(assessment_pool))
 
-    def slice_worker(data, sha):
+    def slice_worker(data, sha, recipe):
         stats = {"runtime": {}}
         token = run_stats.set(stats)
         process_token = slicer.slice_processes.set(processes)
@@ -1595,11 +1661,18 @@ def run_search(
                 result = slicer.slice_bytes(data, plate, before_fresh=fresh_receipt(sha).touch)
             except ERRORS as exc:
                 result = exc
-            analysis = None
+            prepared = None
             if (assessment_pool is not None and not isinstance(result, Exception)
-                    and result.gcode_path and not result.cached):
-                analysis = assessment_pool.submit(analyze, result.gcode_path).result()
-            return result, stats["runtime"], analysis
+                    and result.gcode_path and not slicer.slice_issues(result, control_warning)
+                    and not (result.folder / "yolo-evaluation.json").exists()):
+                try:
+                    prepared = assessment_pool.submit(_assess_search_candidate, result, recipe, data).result()
+                except ERRORS as exc:
+                    prepared = exc
+                else:
+                    for name, elapsed in prepared[2].items():
+                        count_event(name, elapsed)
+            return result, stats["runtime"], prepared
         finally:
             slicer.slice_processes.reset(process_token)
             run_stats.reset(token)
@@ -1674,9 +1747,9 @@ def run_search(
                     saved["used"] += 1
                     _save_checkpoint(checkpoint, saved)
                     if pool is None:
-                        yield (*prepared, partial(slice_worker, state.data, row["sha256"]))
+                        yield (*prepared, partial(slice_worker, state.data, row["sha256"], row["recipe"]))
                     else:
-                        active[pool.submit(slice_worker, state.data, row["sha256"])] = prepared
+                        active[pool.submit(slice_worker, state.data, row["sha256"], row["recipe"])] = prepared
                 slots = budget - saved["used"] - (fresh_reserve if viable else 1)
                 if serial and active:
                     break
@@ -1688,7 +1761,6 @@ def run_search(
                 yield (*prepared, future.result)
 
     for row, state, signature, collect in dispatch_trials():
-        prepared_analysis = None
         if state is None:
             history.append(row)
             _save_checkpoint(checkpoint, saved)
@@ -1698,7 +1770,7 @@ def run_search(
         if note:
             parent = by_sha(note["parent_sha256"], require_replay=True)
         try:
-            trial, runtime, prepared_analysis = collect()
+            trial, runtime, prepared = collect()
             for name, elapsed in runtime.items():
                 count_event(name, elapsed)
             if isinstance(trial, Exception):
@@ -1707,7 +1779,9 @@ def run_search(
             saved["fresh_slices"] += trial.runs
             saved.setdefault("slice_folders", {})[state.sha256] = str(trial.folder)
             row["gcode_sha256"] = getattr(trial, "gcode_sha256", None)
-            row.update(evaluate(trial, recipe, state, prepared_analysis))
+            if isinstance(prepared, Exception):
+                raise prepared
+            row.update(evaluate(trial, recipe, state, prepared))
             if note:
                 reference = by_sha(note.get("reference_sha256"), parent)
                 row["native_parent_timing"] = construction_search.compare_replay_time(parent, row)
