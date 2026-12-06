@@ -29,7 +29,7 @@ from xml.etree import ElementTree as ET
 from . import (
     calibration as _cal, construction_repair, construction_search, deposition, export,
     gcode as motion, geometry, geometry_checks, inner_walls, piece_capacity, plate_layout, project_input,
-    project_rotation, regions as layer_regions, routing, section_scoring, sliced_package, slicer, thermal,
+    project_rotation, regions as layer_regions, routing, section_scoring, sliced_package, slicer,
 )
 from .gcode import ReplayError, _first, _slow_down_layer_time, _tool_setting
 from .piece_capacity import single_capacity as _strong_capacity
@@ -78,15 +78,6 @@ def _has_filament_changes(result, flush_g):
     has_flush = type(flush_g) in (int, float) and 0 < flush_g < math.inf
     print(f"  Filament-change count unavailable, {'using measured flush extrusion' if has_flush else 'skipping flush trials without measured extrusion'}.")
     return has_flush
-
-
-def _executable_gcode_digest(path):
-    digest = hashlib.sha256()
-    with (gzip.open if path.suffix == ".gz" else open)(path, "rb") as stream:
-        for line in stream:
-            if command := line.partition(b";")[0].strip():
-                digest.update(command + b"\n")
-    return digest.digest()
 
 
 def _bead_summary(gcode):
@@ -1492,7 +1483,6 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
             return None
         return assess(digest, result, summary)
 
-    command_digest = cache(_executable_gcode_digest)
 
     def prepare(state, assignment=None, *, source="settings", regions=False, shape_info=None, block=False,
                 target=None, seed=None, parent=None, joint_wall=False, fast_only=False, rotation=None,
@@ -1694,25 +1684,12 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
                     bead_record["rejection"] = "duplicate measured deposition and motion"
                     return None
                 bead_signatures.add(signature)
-            parent_result = parent["result"] if parent is not None else (
-                base_result if state is base_project and not (regions or reoriented or repair) else None)
-            same_as_parent = False
-            if (parent_result is not None and result.gcode_path and parent_result.gcode_path
-                    and abs(result.total_s - parent_result.total_s) <= max(result.tolerance_s, parent_result.tolerance_s)
-                    and abs(result.grams - parent_result.grams) <= 0.01):
-                try:
-                    same_as_parent = command_digest(result.gcode_path) == command_digest(parent_result.gcode_path)
-                except OSError:
-                    pass
-            if same_as_parent:
-                count("equivalent_parent_toolpaths")
-                print(f"  Executable G-code matches parent {parent['assignment'] if parent is not None else {}}")
             candidate = {
                 **metrics, **record_spec, "effective_recipe_sha256": digest, "bead_record": bead_record,
                 "source": source, "project": state, "changes": changes, "assignment": assignment, "result": result,
                 "regions": regions or bool(repair and repair.get("overlap")), "block": block,
                 "piece_trial": piece_trial, "quality_only": quality_only,
-                "same_as_parent": same_as_parent, "union_parents": union_parents,
+                "union_parents": union_parents,
                 **({"raster_volumes": summary["volumes"], "raster_motion": summary["diagnostics"]} if raster_feedback and summary else {}),
                 **({"raster_replay_s": phase_replay_s} if phase_replay_s is not None else {}),
             }
@@ -2703,8 +2680,8 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
     while budget_used < search_end:
         before = len(seen)
         archives = [[(g, seed) for seed in refinement_archive(
-            candidates, baseline_metrics, g, select([c for c in candidates if not c.get("same_as_parent")], goal=g),
-            eligible=lambda c, g=g: not c.get("same_as_parent") and eligible_for_goal(c, g),
+            candidates, baseline_metrics, g, select(candidates, goal=g),
+            eligible=lambda c, g=g: eligible_for_goal(c, g),
             weights=policy(g).weights,
         )] for g in goals]
         def prepared_refinements():
@@ -2771,7 +2748,6 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
             fast_minimums=fast_context["minimums"] if winner.get("fast_only") else None,
             include_native=True, selected_replay=selected_replay)
 
-    compare_native = thermal.native_comparator(base_result.gcode_path, thermal.matched_cooling(cal_entries)[0])
 
     def check_fresh_winner(verified, winner, goal, provenance, candidate_project, check_metrics, *, ranked, piece_winner):
         metrics, fresh_beads, quality_failure = {}, {}, None
@@ -3080,7 +3056,6 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
         check_metrics = bool(quality_base or (goal in orientation_goals and strong_capacity) or piece_winner
                              or winner.get("placement_shell") or winner.get("raster_piece") or winner.get("fast_only")
                              or winner["source"] == "plate layout" or winner.get("local_goal"))
-        thermal_change = thermal.native_settings_changed(base_project, candidate_project)
         check = partial(check_fresh_winner, winner=winner, goal=goal, provenance=provenance,
                         candidate_project=candidate_project, check_metrics=check_metrics,
                         ranked=wall_package is not None, piece_winner=piece_winner)
@@ -3109,12 +3084,6 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
                 raise _FreshQualityFailure(f"{reason}; fallback failed: {exc}") from exc
             record["fallback_reason"] = reason
             return path, record, files
-        if thermal_change:
-            provenance["native_thermal_comparison_source"] = "fresh_editable_slice"
-            try:
-                provenance["native_thermal_comparison"] = compare_native(verified.gcode_path)
-            except (OSError, RuntimeError, ValueError, ReplayError):
-                provenance["native_thermal_comparison"] = "unresolved"
         provenance["native_slicing"] = {"stock": base_result.native_diagnostics, "winner": verified.native_diagnostics}
         if breakdown := stock_replay_breakdown(metrics.get("replay_s"), metrics.get("feature_s")):
             provenance["replay_breakdown"] = breakdown

@@ -129,31 +129,6 @@ def compare(parent, candidate):
     return "within modeled limits"
 
 
-def native_settings_changed(stock, candidate):
-    return any(stock.print_settings.get(k) != candidate.print_settings.get(k) for k in (
-        "slow_down_layer_time", "slow_down_for_layer_cooling", "fan_min_speed", "fan_max_speed",
-        "nozzle_temperature", "nozzle_temperature_initial_layer"))
-
-
-def native_comparator(stock_path, taus):
-    from functools import cache
-    from .runtime import replay_with_paths
-
-    @cache
-    def stock_history():
-        _, _, traced, paths = replay_with_paths(stock_path)
-        return history(traced, paths, taus)
-
-    def compare_native(path, traced=None, paths=None):
-        if stock_path is None or path is None:
-            return "unresolved"
-        if traced is None:
-            _, _, traced, paths = replay_with_paths(path)
-        return compare(stock_history(), history(traced, paths, taus))
-
-    return compare_native
-
-
 def cooling_observation(path, gcode_sha, machine):
     """Fit effective cooling on a measured, constant-fan interval after deposition."""
     if not path.is_file():
