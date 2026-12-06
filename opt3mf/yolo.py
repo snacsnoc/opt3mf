@@ -21,7 +21,7 @@ from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import asdict, replace
-from functools import partial
+from functools import cache, partial
 from itertools import chain, product
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -37,7 +37,7 @@ from .project import OBJECT_KEYS, Change, Project, find_bambu_profiles, flatten_
 from .runtime import cpu_pool
 from .runtime import (
     bed_dimensions, check_positive_finite, count as count_event, distinct_normal, duration, key,
-    measure_toolpath, placement_offset, read_json_cache, replay_with_paths, run_stats, savings,
+    measure_toolpath, placement_offset, read_json_cache, run_stats, savings,
     sha256_bytes as digest, timed, verify_package, write_json_atomic, write_json_cache,
 )
 from .search import WALL_SPEEDS as _LOCAL_WALL_SPEEDS, cooling_targets, scoped_wall_speeds
@@ -47,13 +47,11 @@ ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError,
           ET.ParseError, zipfile.BadZipFile, EOFError, zlib.error)
 
 
-def _source_fingerprint(directory):
+@cache
+def _source_fingerprint():
+    directory = Path(__file__).parent
     return digest(b"".join(p.read_bytes() for p in sorted(directory.iterdir())
                            if p.suffix in {".py", ".cpp", ".c", ".so", ".pyd"}))
-
-
-# Checkpoints belong to the optimizer code loaded in this process.
-_SOURCE_FINGERPRINT = _source_fingerprint(Path(__file__).parent)
 
 
 def _catalog_value(setting, limit, diagnostics, tolerance, *, defect_cap=math.inf, reverse=False):
@@ -570,7 +568,7 @@ def observations(result, a, cases, rotation, single, env, offset, section_cache=
     return dict(
         peak_commanded_flow_by_tool=tool_peaks, peak_replay_flow_by_tool=replay_peaks,
         uncertain_motion_flow_by_tool=uncertain_motion,
-        quality=measured_quality,
+        quality=measured_quality, support_top_z_distance=_first(a.config, "support_top_z_distance"),
         replay_s=a.total_s, grams=result.grams, near_cap_s=a.near_cap_s, above_nominal_commanded_s=above,
         peak_commanded_flow=peak, configured_flow=flow, above_nominal_flow_setting=flow > env["nominal_flow"],
         inner_widths_mm3=dict(widths.most_common(6)), effective_widths_mm3=dict(effective_widths.most_common(6)),
@@ -604,27 +602,8 @@ def set_yield(row, entries, hashes, plate, gcode_sha=None, *, native=False):
     }
 
 
-def frontier(rows):
-    def dominates(a, b):
-        ta, tb = a["replay_s"] + a.get("wasted_time_per_success_s", 0), b["replay_s"] + b.get("wasted_time_per_success_s", 0)
-        ma, mb = round(a["grams"], 5), round(b["grams"], 5)
-        if ta > tb or ma > mb:
-            return False
-        strict = ta < tb or ma < mb
-        for x, y in zip(a["capacity_ratios"], b["capacity_ratios"]):
-            if x is None and y is None:
-                continue
-            if x is None or y is None or x < y:
-                return False
-            strict |= x > y
-        return strict
-
-    valid = [r for r in rows if "score" in r]
-    return [r for r in valid if not any(dominates(o, r) for o in valid)]
-
-
-def rank_finalists(rows, replay, limit=4, *, progress=False, bridge_control=None):
-    """Replay the leading measured recipes, including ones dominated before feed edits."""
+def rank_finalists(rows, limit=4, *, progress=False, bridge_control=None):
+    """Shortlist distinct deposited constructions from measured search results."""
     order = sorted((r for r in rows if "score" in r), key=lambda r: (-r["score"], r["grams"], r["sha256"]))
     finalists, representatives, eligible = [], {}, 0
     for index, row in enumerate(order, 1):
@@ -634,7 +613,9 @@ def rank_finalists(rows, replay, limit=4, *, progress=False, bridge_control=None
             trial = dict(sha256=row["sha256"], native_score=row["score"], score=row["score"],
                          status="unavailable" if issue == "unmeasured bridge starts" else "bridge_rejected", reason=issue)
         else:
-            trial = replay(row)
+            identity = (row["geometry_checks"]["signature"], row["support_top_z_distance"])
+            trial = dict(sha256=row["sha256"], score=row["score"], status="completed",
+                         toolpath_identity=identity)
         if trial["status"] == "completed" and (identity := trial.get("toolpath_identity")):
             representative = representatives.setdefault(identity, row["sha256"])
             if representative != row["sha256"]:
@@ -643,7 +624,6 @@ def rank_finalists(rows, replay, limit=4, *, progress=False, bridge_control=None
         eligible += trial["status"] == "completed"
         if eligible == limit:
             break
-    finalists.sort(key=lambda item: (-item[1]["score"], item[0]["grams"], item[0]["sha256"]))
     return finalists
 
 
@@ -797,7 +777,6 @@ def optimize(args):
         [(path, report) for path in (output.with_suffix(".gcode.3mf"), raw_output, export.output_provenance(raw_output))],
         [(export.output_provenance(path), path) for path in (output, args.baseline_output) if path],
     )
-    backend = "adaptive"
     if getattr(args, "allow_reorient", False):
         print("YOLO tries eligible orientations automatically. --allow-reorient is redundant.", flush=True)
     print(f"Preparing {args.input.name} for YOLO (budget: {budget} evaluations and verification slices).", flush=True)
@@ -831,10 +810,13 @@ def optimize(args):
     bed = project_rotation.rotation_bed(project, plate)
     rotations = ([(selected[0][0], r) for r in geometry.propose_orientations(selected[0][1], bed_dimensions(bed), limit=12)]
                  if single and bed and selected[0][0] in project.editable_objects(plate) and not regions.existing_regions(project)[2] else [])
+    orca = args.slicer == "orca"
+    version = slicer.orca_identity() if orca else slicer.studio_version()
     fingerprint = digest(key([
-        project.sha256, plate, slicer.studio_version(), cases, origin, machine, budget, args.machine, logs,
+        project.sha256, plate, version, cases, origin, machine, budget, args.machine, logs,
         args.surface_error_mm, args.optimize_inner_walls, getattr(args, "experimental_toolpaths", False),
-        backend, _SOURCE_FINGERPRINT, slicer._executable_stamp(slicer.cli_path().resolve()),
+        _source_fingerprint(), ("orca", slicer.ORCA_STATISTICS_SCHEMA) if orca else
+        slicer._executable_stamp(slicer.cli_path().resolve()),
     ]).encode())
     directory = slicer.CACHE_DIR / "yolo" / fingerprint
     directory.mkdir(parents=True, exist_ok=True)
@@ -861,7 +843,7 @@ def optimize(args):
             return run_search(
                 project, input_sha, info, budget, output, directory, Path(scratch), paired_work,
                 cases, origin, single, machine, entries, logs, rotations, sections, selected, args,
-                backend=backend, input_target=input_target, components=components, pool=pool, processes=processes, stack=stack,
+                input_target=input_target, components=components, pool=pool, processes=processes, stack=stack,
                 stop_requested=lambda: stop_requested,
             )
         finally:
@@ -874,17 +856,23 @@ def _save_checkpoint(checkpoint, saved):
 
 
 def _retain_winner(candidate, state, verified, material, package_seconds, exit_code, *,
-                   stage, checkpoint, saved, plate, package_name, toolpath_rewritten):
+                   stage, checkpoint, saved, plate, package_name, toolpath_rewritten, orca=False):
     directory = checkpoint.parent
+    with stage.open("rb") as stream:
+        package_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     record = dict(
-        status="accepted", plate=plate, package_plate=1, package=package_name,
+        status="accepted", plate=plate, package_plate=plate if orca else 1, package=package_name,
         project_sha256=state.sha256, final_gcode_sha256=candidate["variant_sha256"],
-        package_sha256=digest(stage.read_bytes()), time_s=package_seconds,
+        package_sha256=package_sha256, time_s=package_seconds,
         grams=material.grams, filament_g=material.filament_g,
-        bambu_info_exit=exit_code, toolpath_rewritten=toolpath_rewritten,
+        toolpath_rewritten=toolpath_rewritten,
+        **({} if orca else {"bambu_info_exit": exit_code}),
     )
     artifact, temporary = directory / f"{record['package_sha256']}.gcode.3mf", directory / "verified.tmp"
-    shutil.copyfile(stage, temporary)
+    if stage.parent == directory / "control":
+        shutil.copyfile(stage, temporary)
+    else:
+        shutil.move(stage, temporary)
     temporary.replace(artifact)
     previous = saved.get("printable")
     saved["printable"] = {"candidate": candidate, "record": record, "verified": {**asdict(verified), "folder": None}}
@@ -900,12 +888,6 @@ def _retain_winner(candidate, state, verified, material, package_seconds, exit_c
         return directory / f"{old_hash}.gcode.3mf"
 
 
-def _preview_analysis(path):
-    trace = WallTrace()
-    return analyze(path, wall_trace=trace, track_deposition=True), trace
-
-
-@timed("geometry_verdict_s")
 def _geometry_verdict(project, state, plate, analysis, fingerprint, cache, baseline_openings):
     identity = mesh_identity(state, plate, cache["model_ids"])
     signature = verification_signature(state, plate, analysis, identity, fingerprint)
@@ -918,7 +900,7 @@ def _geometry_verdict(project, state, plate, analysis, fingerprint, cache, basel
                                       baseline_openings=None if state.sha256 == project.sha256 else baseline_openings)
             if state.sha256 == project.sha256:
                 baseline_openings[:] = evidence.get("baseline_opening_deviations", [])
-            cache["geometry"][signature] = evidence
+            cache["geometry"][signature] = {**evidence, "signature": digest(key(signature).encode())}
         except ValueError as exc:
             cache["geometry"][signature] = (type(exc), str(exc), getattr(exc, "feature", None))
     else:
@@ -1000,7 +982,7 @@ def _assess_search_candidate(result, recipe, data):
 def run_search(
     project, input_sha, info, budget, output, directory, work, paired_work,
     cases, origin, single, machine, entries, logs, rotations, sections, selected, args,
-    *, backend, input_target, stack, components=None, pool=None, processes=None, stop_requested=lambda: False,
+    *, input_target, stack, components=None, pool=None, processes=None, stop_requested=lambda: False,
 ):
     plate = args.plate
     rotated_pose = _rotation_lookup(project, plate, rotations)
@@ -1029,10 +1011,12 @@ def run_search(
             printable = candidate, state, slicer.SliceResult(**retained["verified"])
         except ERRORS as exc:
             print(f"  Discarding invalid retained winner: {exc}", flush=True)
-            for field in ("printable", "publication_pending", "publication_evidence"):
+            for field in ("printable", "publication_pending"):
                 saved.pop(field, None)
             _save_checkpoint(checkpoint, saved)
     publication_pending = bool(printable and saved.get("publication_pending"))
+    orca = args.slicer == "orca"
+
 
     def slice_one(state, fresh, *, recovery=False):
         if saved["used"] >= budget:
@@ -1046,7 +1030,7 @@ def run_search(
             _save_checkpoint(checkpoint, saved)
 
         return slicer.slice_bytes(state.data, plate, use_cache=False, gcode_dir=fresh,
-                                  before_fresh=charge_fresh)
+                                  before_fresh=charge_fresh, orca=orca, package=orca)
 
     def record_yield(row, state, hashes, gcode_sha=None, *, native=False):
         matching = calibration.matching_setup(
@@ -1064,13 +1048,14 @@ def run_search(
             result = slicer.SliceResult(**{**saved["control_result"], "folder": control_dir})
             path = result.gcode_path
             control_sha = digest(path.read_bytes()) if path is not None else None
-            if control_sha is None or control_sha != saved["control_gcode_sha256"]:
+            if (control_sha is None or control_sha != saved["control_gcode_sha256"]
+                    or (orca and not (control_dir / slicer.ORCA_PACKAGE).is_file())):
                 raise ValueError("control toolpath is missing or differs from its checkpoint")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             result = None
             print(f"  Recovering interrupted search: {exc}", flush=True)
     if result is None:
-        print("  Slicing the control in Bambu Studio...", flush=True)
+        print(f"  Slicing the control in {'OrcaSlicer' if orca else 'Bambu Studio'}...", flush=True)
         recovering = ("control_result" in saved or "control_gcode_sha256" in saved
                       or bool(saved.get("printable") or saved["trials"]))
         result = slice_one(project, control_dir, recovery=recovering)
@@ -1090,10 +1075,10 @@ def run_search(
         _save_checkpoint(checkpoint, saved)
         print("  Replaying the control toolpath...", flush=True)
     history = saved["trials"]
+    density_digits = slicer.sparse_density_digits(result.version)
     # Publication uses the original control slice. Collect its replay evidence once.
-    control_trace = WallTrace() if not (experimental_paths or printable) else None
-    baseline = (analyze(result.gcode_path, wall_trace=control_trace, track_deposition=True)
-                if control_trace is not None else analyze(result.gcode_path))
+    control_trace = WallTrace() if not (orca or printable) else None
+    baseline = analyze(result.gcode_path, wall_trace=control_trace)
     env = envelope(baseline.config, machine, calibration.validated_flow(entries))
     env["filament_max_volumetric_speed"] = baseline.config.get("filament_max_volumetric_speed", "")
     env["multi_filament"] = len(info["filaments"]) > 1 or len(result.filament_g) > 1
@@ -1165,7 +1150,8 @@ def run_search(
     _, _, protected = regions.existing_regions(project) if not locked else (None, None, set())
     if global_ok and not locked:
         speed_probe = bridge_speed_probe(baseline, env["speed"], result.tolerance_s, defect_cap=defect_caps.get("bridge_speed", math.inf))
-        native_search = construction_search.ConstructionSearch(project, plate, baseline, control, env, protected)
+        native_search = construction_search.ConstructionSearch(
+            project, plate, baseline, control, env, protected, density_digits=density_digits)
         if speed_probe is not None:
             indices = project.object_indices()
             if any(indices.get(oid) is None or indices[oid] in protected
@@ -1199,7 +1185,11 @@ def run_search(
             families["infill direction"].append({"object_settings": {oid: {"infill_direction": a} for oid, a in recipe["objects"].items()}}
                                                 if "objects" in recipe else {"settings": recipe})
     field, stress_voxels, donor_volumes, field_failure, mesh = None, [], {}, None, None
-    available_donor = lambda center, half: donor_volumes.setdefault((tuple(center), half), reinforcement.local_volume(baseline, center, half, pose_offsets[None]))
+    def available_donor(center, half):
+        region = tuple(center), half
+        if region not in donor_volumes:
+            donor_volumes[region] = reinforcement.local_volume(baseline, center, half, pose_offsets[None])
+        return donor_volumes[region]
     stock = baseline.config.get("printer_model") == "Bambu Lab A1 mini" and _first(baseline.config, "nozzle_diameter") == .4 and len(info["filaments"]) == 1
     if stock and single and not locked:
         mesh = selected_mesh
@@ -1219,9 +1209,9 @@ def run_search(
             for gain, donor, local_walls in ((12, True, False), (12, True, True), (24, True, False), (24, False, False), (12, False, True)):
                 if local_walls and walls < 1:
                     continue
-                densities = {"hot": slicer.round_sparse_density(min(100, density + gain))}
+                densities = {"hot": round(min(100, density + gain), density_digits or None)}
                 if donor:
-                    densities["cold"] = slicer.round_sparse_density(max(0, density - gain))
+                    densities["cold"] = round(max(0, density - gain), density_digits or None)
                 allocation = {**field, "densities": densities,
                               **({"wall_loops": {"hot": walls + 1, **({"cold": max(1, walls - 1)} if donor else {})}} if local_walls else {})}
                 if donor and (measured_donor := reinforcement.alternate_donor(allocation, stress_voxels, set(), available_donor)):
@@ -1308,7 +1298,7 @@ def run_search(
     seen, parents = {r.get("sha256") for r in [control, *history]}, []
 
     assessment_context = digest(key([
-        project.sha256, plate, control_sha, cases, env, _SOURCE_FINGERPRINT,
+        project.sha256, plate, control_sha, cases, env, _source_fingerprint(),
     ]).encode())
 
     @timed("search_evaluation_s")
@@ -1448,7 +1438,7 @@ def run_search(
                          for oid in eligible}
             if len(densities) == 1 and None not in densities and (corrected := raster_density(
                     densities.pop(), control["volume_by_feature"].get("Sparse infill", 0),
-                    row["volume_by_feature"].get("Sparse infill", 0))):
+                    row["volume_by_feature"].get("Sparse infill", 0), digits=density_digits)):
                 families["raster volume correction"] = [{"settings": {**row["recipe"]["settings"], "sparse_infill_density": corrected}}]
         if "allocation" in row["recipe"] and len(row["recipe"]) == 1:
             spent, alloc = sum(row["volume_by_feature"].values()) / part_volume, row["recipe"]["allocation"]
@@ -1458,7 +1448,8 @@ def run_search(
                                 if "cold" in r["recipe"].get("allocation", {}).get("densities", {})}
                 if (alt := reinforcement.alternate_donor(alloc, stress_voxels, tried_donors, available_donor)) is not None and alt not in families["redistribution refinement"]:
                     families["redistribution refinement"].append(alt)
-            if (adjusted := reinforcement.match_mass(alloc, spent, density, _first(baseline.config, "nozzle_diameter"), parents)) is not None:
+            if (adjusted := reinforcement.match_mass(
+                    alloc, spent, density, _first(baseline.config, "nozzle_diameter"), parents, digits=density_digits)) is not None:
                 if (replacement := {"allocation": adjusted}) not in families["mass-matched refinement"]:
                     families["mass-matched refinement"].append(replacement)
         if (_unsupported_flow(row, env, control) or _lost_component_evidence(control, row)
@@ -1657,9 +1648,6 @@ def run_search(
             state = None
         return row, state, signature
 
-    def fresh_receipt(sha):
-        return directory / f"{sha}.slice-started"
-
     assessment_pool = None
     if pool is not None:
         worker_context["quality_geometry"] = run_stats.get()["geometry"].copy()
@@ -1672,13 +1660,19 @@ def run_search(
             initializer=_init_search_worker, initargs=(worker_context,)))
         stack.callback(cpu_pool.reset, cpu_pool.set(assessment_pool))
 
-    def slice_worker(state, sha, recipe):
+    def slice_worker(state, recipe):
+        fresh_attempted = False
+
+        def mark_fresh():
+            nonlocal fresh_attempted
+            fresh_attempted = True
+
         stats = {"runtime": {}}
         token = run_stats.set(stats)
         process_token = slicer.slice_processes.set(processes)
         try:
             try:
-                result = slicer.slice_bytes(state.data, plate, before_fresh=fresh_receipt(sha).touch)
+                result = slicer.slice_bytes(state.data, plate, before_fresh=mark_fresh, orca=orca)
             except ERRORS as exc:
                 result = exc
             prepared = None
@@ -1687,7 +1681,7 @@ def run_search(
                     prepared = evaluate(result, recipe, state)
                 except ERRORS as exc:
                     prepared = exc
-            return result, stats["runtime"], prepared
+            return result, stats["runtime"], prepared, fresh_attempted
         finally:
             slicer.slice_processes.reset(process_token)
             run_stats.reset(token)
@@ -1704,7 +1698,6 @@ def run_search(
         for reserved in list(reservations):
             row = dict(reserved)
             sha = row["sha256"]
-            spent = not row.pop("tracks_fresh_slice", False) or fresh_receipt(sha).exists()
             rejection = None
             try:
                 state = build_recipe(row["recipe"])
@@ -1714,42 +1707,36 @@ def run_search(
                 rejection = f"cannot recover reserved candidate: {exc}"
                 trial = None
             else:
-                trial = slicer.slice_bytes(state.data, plate, cache_only=True)
+                trial = slicer.slice_bytes(state.data, plate, cache_only=True, orca=orca)
             if trial is None:
                 reservations.remove(reserved)
-                if not spent:
-                    saved["used"] -= 1
-                if spent:
-                    saved["fresh_slices"] += 1
-                if spent or rejection:
-                    row["reason"] = rejection or "interrupted after reserving a fresh slice launch"
-                    history.append(row)
-                    seen.add(sha)
-                _save_checkpoint(checkpoint, saved)
-                fresh_receipt(sha).unlink(missing_ok=True)
+                row["reason"] = rejection or "interrupted before a reusable slice was saved"
+                history.append(row)
+                seen.add(sha)
                 continue
             seen.add(sha)
-            yield row, state, _construction_key(row["recipe"]), lambda: (replace(trial, runs=int(spent)), {}, None)
+            yield row, state, _construction_key(row["recipe"]), lambda: (trial, {}, None, False)
         active = {}
         while active or (not search_stopped() and not publication_pending):
             slots = native_budget - saved["used"] - (fresh_reserve if viable else 1)
             width = args.jobs + processes.max_slicers if pool is not None and viable else 1
-            while not search_stopped() and not publication_pending and slots > 0 and len(active) < width:
+            queued = []
+            while not search_stopped() and not publication_pending and slots > 0 and len(active) + len(queued) < width:
                 tried = {key(r["recipe"]) for r in history}
-                pending = {key(prepared[0]["recipe"]) for prepared in active.values()}
+                pending = {key(prepared[0]["recipe"]) for prepared in chain(active.values(), queued)}
                 if opening_trials is not None and not viable:
                     item = next((it for it in opening_trials if key(it[1]) not in tried | pending), None)
                     proposal = (*item, {}) if item is not None else choose_proposal(tried | pending)
                 else:
                     proposal = choose_proposal(tried | pending)
                 if proposal is None:
-                    if not active:
+                    if not (active or queued):
                         print("No remaining eligible proposals. Verifying finalists.", flush=True)
                     break
                 family, recipe, extra = proposal
                 serial = (family in ("placement construction", "joint placement construction", "construction repair")
                           or bool(extra.get("geometry_repair") or recipe.get("repair")) or extra.get("serial"))
-                if active and serial:
+                if (active or queued) and serial:
                     break
                 prepared = prepare_trial(proposal)
                 row, state, _ = prepared
@@ -1758,16 +1745,23 @@ def run_search(
                 if state is None:
                     yield (*prepared, None)
                 else:
-                    reservations.append(dict(row, tracks_fresh_slice=True))
+                    reservations.append(dict(row))
                     saved["used"] += 1
-                    _save_checkpoint(checkpoint, saved)
-                    if pool is None:
-                        yield (*prepared, partial(slice_worker, state, row["sha256"], row["recipe"]))
-                    else:
-                        active[pool.submit(slice_worker, state, row["sha256"], row["recipe"])] = prepared
+                    queued.append(prepared)
                 slots = native_budget - saved["used"] - (fresh_reserve if viable else 1)
-                if serial and active:
+                if serial and queued:
                     break
+            if queued:
+                _save_checkpoint(checkpoint, saved)
+                for prepared in queued:
+                    row, state, _ = prepared
+                    launch = partial(slice_worker, state, row["recipe"])
+                    if pool is None:
+                        yield (*prepared, launch)
+                    else:
+                        active[pool.submit(launch)] = prepared
+                if pool is None:
+                    continue
             if not active:
                 return
             done, _ = wait(active, return_when=FIRST_COMPLETED)
@@ -1775,25 +1769,25 @@ def run_search(
                 prepared = active.pop(future)
                 yield (*prepared, future.result)
 
+    evaluated = {r["sha256"] for r in history if "gcode_sha256" in r}
     for row, state, signature, collect in dispatch_trials():
         if state is None:
             history.append(row)
-            _save_checkpoint(checkpoint, saved)
             continue
         family, recipe = row["family"], row["recipe"]
         note = row.get("construction_search")
         if note:
             parent = by_sha(note["parent_sha256"], require_replay=True)
         try:
-            trial, runtime, prepared = collect()
+            trial, runtime, prepared, fresh_attempted = collect()
             for name, elapsed in runtime.items():
                 count_event(name, elapsed)
             if isinstance(trial, Exception):
-                saved["fresh_slices"] += int(fresh_receipt(state.sha256).exists())
+                saved["fresh_slices"] += int(fresh_attempted)
                 raise trial
             saved["fresh_slices"] += trial.runs
-            saved.setdefault("slice_folders", {})[state.sha256] = str(trial.folder)
-            row["gcode_sha256"] = getattr(trial, "gcode_sha256", None)
+            row["gcode_sha256"] = trial.gcode_sha256
+            evaluated.add(state.sha256)
             if isinstance(prepared, Exception):
                 raise prepared
             measured, pose_offset = prepared if prepared is not None else evaluate(trial, recipe, state)
@@ -1816,10 +1810,10 @@ def run_search(
                         print(f"  Repeated geometry failure. Prioritizing a different construction: {feature}")
                 print(f"  {family} geometry rejected: {reason}", flush=True)
             else:
-                record_yield(row, state, {state.sha256})
+                record_yield(row, state, {state.sha256}, row["gcode_sha256"], native=True)
                 row.update(objective_rank(control, row))
                 viable = viable or viable_parent(row)
-                print(f"  [{saved['used']}/{budget} budget used or reserved, {len(saved['slice_folders'])} evaluated] "
+                print(f"  [{saved['used']}/{budget} budget used or reserved, {len(evaluated)} evaluated] "
                       f"{family} {row['replay_s']:.1f}s, {row['grams']:.2f}g, joint score {row['score']:.4f}", flush=True)
                 record_search_feedback(row)
                 if capacity_eligible([row]):
@@ -1831,28 +1825,26 @@ def run_search(
         history.append(row)
         saved["pending_slices"][:] = [pending for pending in saved["pending_slices"]
                                         if pending["sha256"] != state.sha256]
-        _save_checkpoint(checkpoint, saved)
-        fresh_receipt(state.sha256).unlink(missing_ok=True)
 
     failures = saved.setdefault("publication_failures", [])
 
     @timed("inner_wall_postprocess_s")
-    def postprocess(state, verified, row, analysis, trace, *, preview=False, selected_replay=None):
+    def postprocess(state, verified, row, analysis, trace, *, selected_replay=None):
         original = verified.gcode_path.read_bytes()
         motion, edits = {"before_quality": row["quality"]}, {}
+        if orca:
+            return original, analysis.total_s, motion, edits
         if args.optimize_inner_walls is False:
             return inner_walls.update_estimates(original, analysis, trace), analysis.total_s, motion, edits
         try:
             ceiling, protected = inner_walls.wall_limits(
                 state, project, plate, defect_caps, analysis.config.get("inner_wall_speed"))
             depth = max(_first(analysis.config, k) for k in ("top_shell_thickness", "bottom_shell_thickness"))
-            final, _, trial, edits, finish_revisits = inner_walls.run(
+            final, _, trial, edits, _ = inner_walls.run(
                 verified, verified.folder, min(ceiling, env["speed"]), protected, {}, "yolo", {},
                 "pose" in row["recipe"], motion, shell_depth=depth, replay=(analysis, trace),
-                report_revisits=not preview, selected_replay=selected_replay,
+                report_revisits=False, selected_replay=selected_replay,
             )
-            if finish_revisits is not None:
-                finish_revisits()
             seconds = trial["time_s"]
         except ERRORS as exc:
             motion["reason"], seconds = str(exc), analysis.total_s
@@ -1863,116 +1855,18 @@ def run_search(
                 raise ValueError("replay source differs from the original toolpath")
         return final, seconds, motion, edits
 
-    finalist_replays = saved.setdefault("finalist_replays", {})
-    finalist_evidence = {}
-
-    def replay_saved_direct(row):
-        summary = {"sha256": row["sha256"], "native_score": row["score"], "score": row["score"]}
-        try:
-            state = build_recipe(row["recipe"])
-            folder = Path(saved["slice_folders"][row["sha256"]])
-            if state.sha256 != row["sha256"] or folder.parent != slicer.SLICES_DIR:
-                raise ValueError("cached slice identity changed")
-            gcode_sha = row.get("gcode_sha256")
-            raw = slicer.read_verified_gcode(slicer.cached_gcode_path(folder, plate), gcode_sha)
-            if state.sha256 in finalist_replays:
-                count_event("finalist_replays_avoided")
-                return finalist_replays[state.sha256]
-            if rejection := row.get("early_geometry_rejection") or row.get("finalist_geometry_rejection"):
-                count_event("finalist_replays_avoided")
-                return dict(summary, status="geometry_rejected", geometry_rejected=rejection)
-            with tempfile.TemporaryDirectory(prefix="preview-", dir=work) as scratch:
-                preview_work = Path(scratch)
-                local = preview_work / f"plate_{plate}.gcode"
-                local.write_bytes(raw)
-                del raw
-                cached = slicer.SliceResult(plate, state.sha256, row["slicer_version"], 0,
-                                            row["time_s"], row["time_s"], row["grams"], folder=preview_work)
-                if assessment_pool is not None:
-                    a, trace = assessment_pool.submit(_preview_analysis, local).result()
-                else:
-                    a, trace = _preview_analysis(local)
-                if deposition_digest(a) != row["deposition_sha256"] or abs(a.total_s - row["replay_s"]) > 0.001:
-                    raise ValueError("cached paths differ from measured trial")
-                try:
-                    geometry_evidence = row.get("geometry_checks") or geometry_verdict(state, a, row["deposition_sha256"])
-                except ValueError as exc:
-                    row["finalist_geometry_rejection"] = str(exc)
-                    return dict(summary, status="geometry_rejected", geometry_rejected=str(exc))
-                final, seconds, motion, edits = postprocess(state, cached, row, a, trace, preview=True)
-            final_sha = digest(final)
-            adjusted = {**row, "replay_s": seconds}
-            record_yield(adjusted, state, {state.sha256}, final_sha, native=not edits)
-            score = objective_rank(control, adjusted)["score"]
-            geometry_signature = verification_signature(
-                state, plate, a, mesh_identity(state, plate, model_ids), row["deposition_sha256"])
-            rewrite_context = None
-            if can_try_paths:
-                rewrite_context = sorted(state.editable_objects(plate)), sorted(regions.existing_regions(state)[2])
-            identity = digest(key([gcode_sha, final_sha, geometry_signature, row["recipe"].get("pose"),
-                                   row["grams"], row.get("filament_g"), row.get("capacity_ratios"),
-                                   score, rewrite_context]).encode())
-            summary.update(score=score, status="completed", toolpath_identity=identity,
-                           time_s=seconds, geometry_checks=geometry_evidence, native_gcode_sha256=gcode_sha,
-                           selected_pct=motion.get("selected_pct"), reason=motion.get("reason"))
-            summary["_evidence"] = (gcode_sha, a, trace)
-            return summary
-        except ERRORS as exc:
-            return dict(summary, status="unavailable", reason=f"cached replay unavailable: {exc}")
-
-    preview_futures = {}
-
-    def preview_task(row):
-        token = cpu_pool.set(assessment_pool)
-        try:
-            return replay_saved_direct(dict(row))
-        finally:
-            cpu_pool.reset(token)
-
-    def replay_saved(row):
-        future = preview_futures.pop(row["sha256"], None)
-        summary = future.result() if future is not None else replay_saved_direct(row)
-        if evidence := summary.pop("_evidence", None):
-            finalist_evidence[row["sha256"]] = evidence
-        if summary.get("status") == "completed":
-            finalist_replays[row["sha256"]] = summary
-        elif summary.get("geometry_rejected"):
-            row["finalist_geometry_rejection"] = summary["geometry_rejected"]
-        return summary
-
     shortlist_rows = [row for row in capacity_eligible(history)
                       if "score" in row and not _unsupported_flow(row, env, control)]
-    if pool is not None and not publication_pending:
-        preview_order = sorted(shortlist_rows, key=lambda r: (-r["score"], r["grams"], r["sha256"]))
-        for row in preview_order[:min(args.jobs, 4)]:
-            if row.get("geometry_checks") and not _bridge_start_regression(control, row):
-                preview_futures[row["sha256"]] = pool.submit(preview_task, row)
-    shortlisted = ([] if publication_pending
-                   else rank_finalists(shortlist_rows, replay_saved, progress=True, bridge_control=control))
     _save_checkpoint(checkpoint, saved)
+    shortlisted = ([] if publication_pending
+                   else rank_finalists(shortlist_rows, progress=True, bridge_control=control))
     order = [r for r, v in shortlisted if v["status"] in ("completed", "unavailable")]
-
     order.insert(0, control)
     fresh_scores = saved.setdefault("fresh_scores", [])
     rejected_geometry = set(saved.get("rejected_geometry", []))
 
-    def finalist_analysis(path, collect_paths, *, fresh):
-        if collect_paths:
-            try:
-                native, trace, traced, paths = replay_with_paths(path)
-            except ERRORS:
-                pass
-            else:
-                if not fresh:
-                    native.deposit_start_s = None
-                return native, trace if fresh else None, (path, traced, paths)
-        if fresh:
-            trace = WallTrace()
-            return analyze(path, wall_trace=trace, track_deposition=True), trace, None
-        return analyze(path), None, None
-
-    cooling_taus, cooling_runs = thermal.matched_cooling(entries)
-    compare_native = thermal.native_comparator(result.gcode_path, cooling_taus)
+    if can_try_paths and not publication_pending:
+        cooling_taus, cooling_runs = thermal.matched_cooling(entries)
 
     @timed("fresh_assessment_s")
     def publishable(row):
@@ -1988,34 +1882,16 @@ def run_search(
         if verified.sha256 != state.sha256 or verified.plate != plate:
             raise ValueError("fresh slice does not identify the selected editable recipe")
         slicer.check_fresh_slice(verified, row)
-        thermal_change = row is not control and thermal.native_settings_changed(project, state)
-        collect_paths = thermal_change
-        if row is control and (control_trace is not None):
+        if row is control:
             slicer.read_verified_gcode(verified.gcode_path, control_sha, read=False)
-            a, trace, parent_replay = baseline, control_trace, None
+            a, trace = baseline, control_trace
             fresh = dict(control_measurements)
         else:
-            cached = finalist_evidence.get(row["sha256"]) if not collect_paths else None
-            if cached is not None:
-                with verified.gcode_path.open("rb") as stream:
-                    if hashlib.file_digest(stream, "sha256").hexdigest() != cached[0]:
-                        cached = None
-            if cached is None:
-                a, trace, parent_replay = finalist_analysis(verified.gcode_path, collect_paths, fresh=True)
-            else:
-                _, a, trace = cached
-                parent_replay = None
-                count_event("finalist_evidence_reused")
+            trace = WallTrace() if not orca else None
+            a = analyze(verified.gcode_path, wall_trace=trace)
             fresh = assess(verified, row["recipe"], state, a)
         if row is not control and (issue := _unsupported_flow(fresh, env, control)):
             raise ValueError(issue)
-        if thermal_change:
-            fresh["native_thermal_comparison"] = "unresolved"
-            if parent_replay is not None:
-                try:
-                    fresh["native_thermal_comparison"] = compare_native(*parent_replay)
-                except ERRORS:
-                    pass
         record_yield(fresh, state, {state.sha256})
         fresh.update(objective_rank(control, fresh))
         if note := row.get("construction_search"):
@@ -2153,13 +2029,19 @@ def run_search(
     stage = work / "sliced.3mf"
 
     def check_package(state, material, analysis, data, seconds, *, variant):
+        if orca:
+            package = material.folder / slicer.ORCA_PACKAGE
+            sliced_package.verify(package, data, material.total_s,
+                                  material={"grams": material.grams, "filament_g": material.filament_g}, orca_plate=plate)
+            return package, None
         sliced_package.write(stage, state, material, analysis, data, seconds)
-        return verify_package(stage, data, seconds, material if variant else None)
+        _, exit_code = verify_package(stage, data, seconds, material if variant else None)
+        return stage, exit_code
 
     def record_failure(failure, *, deduplicate=False):
         if not deduplicate or failure not in failures:
             failures.append(failure)
-        _save_checkpoint(checkpoint, saved)
+            _save_checkpoint(checkpoint, saved)
 
     def missing_stock_cases(candidate):
         return [dict(source=source, case=case)
@@ -2169,13 +2051,12 @@ def run_search(
                 ) if stock_r is not None and stock_r > 0 and measured is None]
 
     best_editable, retained = None, printable is not None
-    path_rows = [printable[0]] if retained else []
     backing_checks = {}
     stock_backing_key = control["deposition_sha256"], _first(baseline.config, "support_top_z_distance")
 
     @timed("solid_backing_s")
     def backing_issue(analysis, row):
-        key = row["deposition_sha256"], _first(analysis.config, "support_top_z_distance")
+        key = row["deposition_sha256"], row["support_top_z_distance"]
         if key == stock_backing_key:
             return None
         if stock_backing_key not in backing_checks:
@@ -2197,18 +2078,15 @@ def run_search(
                 return reason
         incumbent = printable[0] if printable else None
         if incumbent is not None and _printable_rank(incumbent) >= _printable_rank(candidate):
-            if variant_trial is not None:
-                path_rows.append(candidate)
             return
         try:
-            _, exit_code = check_package(state, material, analysis, data, seconds, variant=variant_trial is not None)
+            verified_package, exit_code = check_package(state, material, analysis, data, seconds, variant=variant_trial is not None)
         except ERRORS as exc:
             if edited and variant_trial is None:
                 return str(exc) or type(exc).__name__
             raise
         if variant_trial is not None:
             variant_trial["package_verified"] = True
-            path_rows.append(candidate)
         if single and components is None and origin == "declared" and any(c["kind"] == "bending" for c in cases):
             from .piece_capacity import _extrusion_issue
 
@@ -2230,24 +2108,30 @@ def run_search(
             )
         obsolete = _retain_winner(
             candidate, state, verified, material, seconds, exit_code,
-            stage=stage, checkpoint=checkpoint, saved=saved, plate=plate, package_name=package_name,
-            toolpath_rewritten=edited or variant_trial is not None,
+            stage=verified_package, checkpoint=checkpoint, saved=saved, plate=plate, package_name=package_name,
+            toolpath_rewritten=edited or variant_trial is not None, orca=orca,
         )
         printable = candidate, state, verified
         if obsolete is not None:
             obsolete.unlink(missing_ok=True)
 
-    failed_finalists = set()
+    failed_finalists, failed_backing = set(), set()
     proposals = chain(order, _finalist_alternates(shortlisted, failed_finalists))
     for proposal in (() if publication_pending else proposals):
-        if (retained and proposal is control) or (proposal is not control and saved["used"] >= native_budget):
+        if proposal is control:
+            if retained:
+                continue
+        elif (saved["used"] >= native_budget
+              or (proposal["deposition_sha256"], proposal["support_top_z_distance"]) in failed_backing):
             continue
         # If stock is still the winner, give its best measured motion change the last
         # fresh slice before spending every slot on constructions that lose backing.
         if (proposal is not control and failed_finalists and printable and printable[0]["sha256"] == control["sha256"]
                 and (proposal is order[-1] or saved["used"] + 1 == native_budget)):
             tried = failed_finalists | {f["sha256"] for f in fresh_scores}
-            fallback = _stock_motion_fallback(shortlist_rows, control, printable[0], tried)
+            fallback = _stock_motion_fallback(
+                (r for r in shortlist_rows if (r["deposition_sha256"], r["support_top_z_distance"]) not in failed_backing),
+                control, printable[0], tried)
             if fallback is not None and fallback is not proposal:
                 print(f"  Trying {fallback['family']} on the stock construction after finalist rejection.", flush=True)
                 proposal = fallback
@@ -2255,9 +2139,14 @@ def run_search(
         failed = True
         try:
             state, verified, a, trace, row = publishable(row)
-            native_bridge_issue = ((_bridge_start_regression(control, row) or backing_issue(a, row))
-                                   if proposal is not control else None)
-            if (not native_bridge_issue and not _lost_component_evidence(control, row)
+            if proposal is not control:
+                issue = _bridge_start_regression(control, row)
+                if not issue and (issue := backing_issue(a, row)):
+                    failed_backing.add((row["deposition_sha256"], row["support_top_z_distance"]))
+                if issue:
+                    proposal["fresh_bridge_rejection"] = issue
+                    raise ValueError(issue)
+            if (not _lost_component_evidence(control, row)
                     and (best_editable is None or row["score"] > best_editable[0]["score"])):
                 best_editable = (row, state, verified)
             native_row, edit_rejection = row, None
@@ -2277,7 +2166,7 @@ def run_search(
                 cand = dict(cand, motion=mot, variant_sha256=digest(data))
                 record_yield(cand, state, {state.sha256}, cand["variant_sha256"], native=not is_edited)
                 cand.update(objective_rank(control, cand))
-                b_issue = native_bridge_issue or (_bridge_start_regression(control, cand) if is_edited else None)
+                b_issue = _bridge_start_regression(control, cand) if is_edited else None
                 return cand, b_issue, consider(cand, data, a, verified, state, verified, secs,
                                                edited=is_edited, bridge_issue=b_issue)
 
@@ -2295,7 +2184,6 @@ def run_search(
             if not issue and not bridge_issue:
                 if row["sha256"] != control["sha256"]:
                     fresh_scores.append({"sha256": row["sha256"], "score": row["score"]})
-                path_rows.append(row)
             if issue:
                 proposal["fresh_bridge_rejection"] = issue
                 record_failure({"family": row["family"], "sha256": row["sha256"], "reason": issue}, deduplicate=True)
@@ -2350,30 +2238,21 @@ def run_search(
     }
     calibration_text = (f"{env['calibrated_flow']:g} mm3/s calibrated"
                         if env["calibrated_flow"] else "no matching flow calibration")
+    replay_peak = max(winner["peak_replay_flow_by_tool"].values(), default=None)
+    replay_text = f" Replay peak {replay_peak:.2f} mm3/s." if replay_peak is not None else ""
     print(f"Flow setting {configured_flow:g} vs nominal {env['nominal_flow']:g} mm3/s "
-          f"({calibration_text}). {winner['above_nominal_commanded_s']:.2f}s commanded over nominal. "
-          "Physical flow unmeasured.")
-    if comparison := winner.get("native_thermal_comparison"):
-        print(f"Native cooling comparison to stock: {comparison} (thermal model).")
+          f"({calibration_text}).{replay_text} "
+          f"{winner['above_nominal_commanded_s']:.2f}s commanded over nominal. Physical flow unmeasured.")
     rejected = ({v["sha256"] for _, v in shortlisted if v["status"] in ("geometry_rejected", "bridge_rejected")}
                 | rejected_geometry | {r["sha256"] for r in history if "early_geometry_rejection" in r})
-    fresh_ids = {r["sha256"] for r in path_rows}
     fresh_scored_ids = {f["sha256"] for f in fresh_scores}
     failed_native = {r["sha256"] for r in failures if "stage" not in r} - fresh_scored_ids
-    checked_rows = [
-        {**r, "geometry_checks": v["geometry_checks"]} for r, v in shortlisted
-        if v["status"] == "completed" and r["sha256"] not in rejected | fresh_ids | failed_native
-        and not r.get("fresh_bridge_rejection")
-    ] + path_rows
-    checked_ids = {r["sha256"] for r in checked_rows} | {r["sha256"] for r in [control, *history] if r.get("geometry_feasible")}
-    unchecked = [r["sha256"] for r in [control, *history] if "score" in r and r["sha256"] not in checked_ids | rejected]
-    pareto = frontier(checked_rows)
     publication_errors = {r["sha256"]: r["reason"] for r in failures}
     fastest_viable = [
         dict(sha256=r["sha256"], recipe=r["recipe"], replay_s=r["replay_s"], grams=r["grams"],
              score=r["score"], capacity_ratios=r["capacity_ratios"], geometry_checks=r["geometry_checks"],
              reason=publication_errors.get(r["sha256"]) or (
-                 "lower fresh speed–strength score" if r["sha256"] in checked_ids and r["sha256"] in fresh_scored_ids
+                 "lower fresh speed–strength score" if r["sha256"] in fresh_scored_ids
                  else "not selected for fresh publication by speed–strength ranking"
              ))
         for r in sorted(
@@ -2397,14 +2276,13 @@ def run_search(
         construction_restrictions=native_search.restrictions if native_search else [], experimental=True,
         stage_seconds={k: v for k, v in rt.items() if k.endswith("_s")},
         evaluation_cache_hits=rt.get("evaluation_cache_hits", 0), quality_cache_hits=rt.get("geometry_hits", 0),
-        finalist_replays_avoided=rt.get("finalist_replays_avoided", 0),
-        distinct_candidate_evaluations=len(saved.get("slice_folders", {})),
+        distinct_candidate_evaluations=len(evaluated),
         structural_cache_hits=rt.get("structural_cache_hits", 0),
         geometry_verdict_cache_hits=rt.get("geometry_verdict_cache_hits", 0),
         plate=plate, input_sha256=input_sha, output_sha256=state.sha256,
         time_s=verified.total_s, grams=verified.grams, filament_g=verified.filament_g,
         slicer_version=verified.version, warning=verified.warning, tolerance_s=verified.tolerance_s,
-        search=backend, surrogate_fallback=[], budget=budget, budget_used=saved["used"], slices_used=saved["fresh_slices"],
+        budget=budget, budget_used=saved["used"], slices_used=saved["fresh_slices"],
         jobs=getattr(args, "jobs", 1), peak_slice_jobs=max(1, processes.peak) if processes else 1,
         control_recovery_slices=saved.get("control_recovery_slices", 0),
         printer=info["printer"], filaments=info["filaments"], machine=args.machine, envelope=env,
@@ -2420,13 +2298,8 @@ def run_search(
         rotations=rotations,
         structural_model="connected finite bead footprints and equal-area rectangular bead inertia, uncalibrated welds",
         fresh_finalist_reserve=fresh_reserve,
-        verified_finalist_scores=fresh_scores, finalist_replays=[summary for _, summary in shortlisted],
-        original=control, control_geometry=control_geometry, selected=winner, unchecked_candidates=unchecked,
-        frontier=[r.get("variant_sha256", r["sha256"]) for r in pareto],
-        frontier_points=[dict(editable_sha256=r["sha256"], gcode_sha256=r.get("variant_sha256"),
-                              strategy=r.get("toolpath_strategy", r["family"]), replay_s=r["replay_s"],
-                              grams=r["grams"], capacity_ratios=r["capacity_ratios"], score=r["score"]) for r in pareto],
-        publication_status=publication_status, search_blocked_reason=None,
+        verified_finalist_scores=fresh_scores, original=control, control_geometry=control_geometry, selected=winner,
+        publication_status=publication_status,
         verified_time_s=accepted["time_s"] if accepted else None,
         seconds_saved=control["replay_s"] - accepted["time_s"] if accepted else None,
         evaluated_build_normals=[normals[0], *[rotations[r["recipe"]["pose"]][1][2] for r in history
@@ -2434,13 +2307,16 @@ def run_search(
         geometry_failure_clusters=[dict(construction=c, feature=f, count=n) for (c, f), n in failure_clusters.items()],
         geometry_redirects=redirects,
         geometry_deferred_trials=sum(r.get("reason", "").startswith("deferred timing-only") for r in history),
-        fastest_viable_alternatives=fastest_viable, toolpath_variants=custom_trials, custom_parent_quota=1,
+        fastest_viable_alternatives=fastest_viable, custom_parent_quota=1,
         custom_evaluations=saved.get("custom_used", 0), custom_evaluation_budget=custom_reserve,
-        matched_cooling_runs=cooling_runs, cooling_time_constants_s=cooling_taus,
         reinforcement_field=field or {"unavailable": field_failure},
         trials=history, publication_failures=failures, sliced_package=accepted or {"status": "skipped"},
         experimental_limits=["thermal contact and voxel stress fields are uncalibrated; dimensional accuracy and print yield require physical measurements"],
     )
+    if not publication_pending:
+        report["toolpath_variants"] = custom_trials
+        if can_try_paths:
+            report.update(matched_cooling_runs=cooling_runs, cooling_time_constants_s=cooling_taus)
     report["native_slicing"] = {"stock": result.native_diagnostics, "winner": verified.native_diagnostics}
     if accepted and (breakdown := export.replay_breakdown(
             control["replay_s"], control.get("feature_s"), accepted["time_s"], winner.get("feature_s"))):
@@ -2449,17 +2325,8 @@ def run_search(
         report["missing_stock_capacity_cases"] = missing
         report["verified_capacity_alternative"] = saved.get("verified_capacity_alternative")
 
-    evidence_fields = (
-        "surrogate_fallback", "verified_finalist_scores", "finalist_replays",
-        "unchecked_candidates", "frontier", "frontier_points", "fastest_viable_alternatives",
-        "toolpath_variants", "matched_cooling_runs", "reinforcement_field",
-    )
-    if publication_pending:
-        evidence = saved.get("publication_evidence", {})
-        report.update({f: evidence[f] for f in evidence_fields if f in evidence})
     if accepted:
         saved["publication_pending"] = True
-        saved["publication_evidence"] = {f: report[f] for f in evidence_fields}
         _save_checkpoint(checkpoint, saved)
     return _publish_yolo(args, output, work, paired_work, checkpoint, project, result,
                          state, accepted, report, cases, load_evidence, input_target=input_target)
@@ -2483,9 +2350,12 @@ def _publish_yolo(args, output, work, paired_work, checkpoint, project, result, 
     raw_sidecar = export.output_provenance(raw_output)
     if accepted:
         cached_package, selected = checkpoint.parent / f"{accepted['package_sha256']}.gcode.3mf", work / "selected.gcode.3mf"
-        shutil.copyfile(cached_package, selected)
+        try:
+            os.link(cached_package, selected)
+        except OSError:
+            shutil.copyfile(cached_package, selected)
         with zipfile.ZipFile(selected) as archive:
-            raw = archive.read(sliced_package.PLATE_GCODE)
+            raw = archive.read(f"Metadata/plate_{accepted['package_plate']}.gcode")
         if (raw_sha := digest(raw)) != accepted["final_gcode_sha256"]:
             raise ValueError("raw G-code differs from the verified sliced plate")
         raw_stage, raw_report = work / "selected.gcode", work / "raw-report.json"
@@ -2505,7 +2375,7 @@ def _publish_yolo(args, output, work, paired_work, checkpoint, project, result, 
         checkpoint.unlink()
         cached_package.unlink(missing_ok=True)
     print(f"Saved {output} and {sidecar}.")
-    if trials := [t for t in report["toolpath_variants"] if t["status"] != "skipped"]:
+    if trials := [t for t in report.get("toolpath_variants", ()) if t["status"] != "skipped"]:
         print(f"Custom paths: {sum(t.get('package_verified', False) for t in trials)} verified of {len(trials)} trials; "
               f"selected {winner.get('toolpath_strategy', 'native construction and motion')}.")
     if not accepted:
@@ -2521,12 +2391,12 @@ def _publish_yolo(args, output, work, paired_work, checkpoint, project, result, 
                   f"across {evidence['opening_deviation_sections']} affected sections.")
     print(f"Verified sliced plate {package}. Raw G-code saved to {raw_output}.\nSelected recipe {key(winner['recipe'])}")
     if winner["warning"]:
-        print(f"Bambu Studio warning: {winner['warning']}")
+        print(f"{'OrcaSlicer' if slicer.sliced_by_orca(report) else 'Bambu Studio'} warning: {winner['warning']}")
     print(f"Estimated material {control['grams']:.2f} -> {winner['grams']:.2f}g. Near-cap exposure {control['near_cap_s']:.2f} -> {winner['near_cap_s']:.2f}s.")
     for label, record in (("Original", control), ("Selected", winner)):
         q, air = record["quality"], record["quality"]["air"]
         unsupported = air["bridge_anchors"]["unsupported_start"]["paths"] + air["bridge_anchors"]["neither_end"]["paths"]
-        print(f"{label} exposed bridges {air['bridges_mm']} mm, longest {air['longest_bridge_mm']} mm, "
+        print(f"{label} exposed bridges {air['bridges_mm']} mm, longest run along path {air['longest_bridge_mm']} mm, "
               f"{unsupported} bridge paths starting unsupported, overhang walls {air['overhang_wall_area_mm2']} mm². "
               f"Top/bottom mean solid thickness {q['top']['solid_mm']} / {q['bottom']['solid_mm']} mm.")
     if missing := report.get("missing_stock_capacity_cases"):

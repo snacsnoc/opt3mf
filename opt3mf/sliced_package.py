@@ -10,7 +10,7 @@ from .project import (
     checked_zip_names, find_bambu_profiles, flatten_preset, write_zip_entry,
 )
 from .runtime import timed
-from .slicer import cli_path
+from .slicer import _orca_result, _plate_entry, _sample, cli_path, sliced_by_orca
 
 REL_FILE = "Metadata/_rels/model_settings.config.rels"
 GCODE_REL = "http://schemas.bambulab.com/package/2021/gcode"
@@ -116,12 +116,11 @@ def write(path, project, verified, source, gcode, seconds):
             write_zip_entry(archive, name, payload)
 
 
-def _check_contents(file, seconds, *, expected=None, gcode_sha256=None, material=None):
-    member = PLATE_GCODE
+def _check_contents(file, seconds, *, expected=None, gcode_sha256=None, material=None, orca_plate=None):
+    plate = orca_plate if orca_plate is not None else 1
+    member = f"Metadata/plate_{plate}.gcode"
     with zipfile.ZipFile(file) as archive:
         names = checked_zip_names(archive)
-        if archive.testzip():
-            raise ValueError("invalid package members")
         if {n for n in names if n.lower().endswith(".gcode")} != {member}:
             raise ValueError("unexpected embedded plate toolpaths")
         data = archive.read(member)
@@ -129,32 +128,51 @@ def _check_contents(file, seconds, *, expected=None, gcode_sha256=None, material
                 or (gcode_sha256 is not None and hashlib.sha256(data).hexdigest() != gcode_sha256)
                 or archive.read(member + ".md5") != hashlib.md5(data).hexdigest().upper().encode()):
             raise ValueError("embedded G-code or MD5 differs from selected replay")
-        meta = _plate(ET.fromstring(archive.read(MODEL_SETTINGS)), "plater_id", 1)
-        info = _plate(ET.fromstring(archive.read(SLICE_INFO)), "index", 1)
+        meta = _plate(ET.fromstring(archive.read(MODEL_SETTINGS)), "plater_id", plate)
+        info = _plate(ET.fromstring(archive.read(SLICE_INFO)), "index", plate)
         rels = ET.fromstring(archive.read(REL_FILE))
+        native_prediction = info.find("metadata[@key='prediction']")
         if (meta.find(f"metadata[@key='gcode_file'][@value='{member}']") is None
-                or info.find(f"metadata[@key='prediction'][@value='{round(seconds)}']") is None
+                or native_prediction is None
+                or native_prediction.get("value") not in (
+                    {str(round(seconds)), str(int(seconds))} if orca_plate else {str(round(seconds))})
                 or not any(r.get("Target") == "/" + member and r.get("Type") == GCODE_REL for r in rels)):
             raise ValueError("package plate relationship or time prediction failed verification")
-        if material is not None:
+        if orca_plate or material is not None:
             grams, per_tool = _measurement(material.get("grams")), material.get("filament_g")
             if not isinstance(per_tool, dict) or not per_tool:
                 raise ValueError("invalid per-filament measurements")
             weights = {int(k): _measurement(v) for k, v in per_tool.items()}
             if (node := info.find("metadata[@key='weight']")) is None or abs(_measurement(node.get("value")) - grams) > 0.00501:
                 raise ValueError("package weight differs from replayed filament")
+            used = info.findall("filament")
+            if {int(f.get("id")) for f in used} != set(weights):
+                raise ValueError("package tool mapping differs from measured material")
+            if any(abs(_measurement(f.get("used_g")) - weights[int(f.get("id"))]) > 0.00501 for f in used):
+                raise ValueError("package filament weights differ from measured material")
+            if orca_plate:
+                stats = json.loads(archive.read(f"Metadata/plate_{plate}.statistics.json"))
+                measured, per_tool = _sample(_plate_entry(_orca_result(stats, plate), plate), plate, 0)
+                if (measured["total_s"], measured["grams"], per_tool) != (seconds, grams, weights):
+                    raise ValueError("embedded Orca statistics differ from the verified slice")
+                if len(used) != len(weights):
+                    raise ValueError("duplicate package filament ID")
+                if not (footer := re.search(rb"(?m)^; filament used \[g\] = ([^\r\n]+)", data)):
+                    raise ValueError("missing Orca G-code filament weights")
+                gcode_weights = [_measurement(g) for g in footer[1].split(b",")]
+                if (max(weights) > len(gcode_weights)
+                        or any(abs(g - weights.get(i, 0)) > 0.00501 for i, g in enumerate(gcode_weights, 1))):
+                    raise ValueError("G-code filament weights differ from Orca statistics")
+                return data
             header = data.split(b"; HEADER_BLOCK_END", 1)[0]
             def header_nums(name):
                 if not (m := _filament_header_match(header, name)):
                     raise ValueError("missing per-tool G-code filament header")
                 return [_measurement(x) for x in m[2].split(b",")]
-            gl, ml, used = header_nums(b"weight [g]"), header_nums(b"length [mm]"), info.findall("filament")
-            if {int(f.get("id")) for f in used} != set(weights):
-                raise ValueError("package tool mapping differs from measured material")
+            gl, ml = header_nums(b"weight [g]"), header_nums(b"length [mm]")
             for f in used:
                 i = int(f.get("id")) - 1
                 if (not 0 <= i < min(len(gl), len(ml)) or abs(gl[i] - weights[i + 1]) > 0.011
-                        or abs(_measurement(f.get("used_g")) - weights[i + 1]) > 0.00501
                         or abs(_measurement(f.get("used_m")) * 1000 - ml[i]) > 0.0051):
                     raise ValueError("G-code filament headers differ from package metadata")
         scene = ET.fromstring(archive.read("3D/3dmodel.model"))
@@ -184,8 +202,9 @@ def published_provenance(path):
 def verify_published(project, provenance, plate):
     record = _package_record(provenance)
     project_sha = provenance.get("output_sha256") if isinstance(provenance, dict) else None
+    orca = isinstance(provenance, dict) and sliced_by_orca(provenance)
     if (not isinstance(record, dict) or record.get("status") != "accepted" or record.get("package") != project.path.name
-            or type(record.get("package_plate")) is not int or record["package_plate"] != 1
+            or type(record.get("package_plate")) is not int or record["package_plate"] != (provenance.get("plate") if orca else 1)
             or not isinstance(project_sha, str) or len(project_sha) != 64 or record.get("project_sha256") != project_sha
             or type(provenance.get("plate")) is not int or record.get("plate") != provenance.get("plate")):
         raise ValueError("provenance does not identify this sliced package")
@@ -206,17 +225,19 @@ def verify_published(project, provenance, plate):
             or not isinstance(gcode_sha256, str) or len(gcode_sha256) != 64):
         raise ValueError("invalid sliced trial time or G-code hash in provenance")
     try:
-        _check_contents(io.BytesIO(project.data), seconds, gcode_sha256=gcode_sha256,
+        _check_contents(io.BytesIO(project.data), _measurement(provenance["time_s"]) if orca else seconds,
+                        gcode_sha256=gcode_sha256, orca_plate=record["package_plate"] if orca else None,
                         material=record if "filament_g" in record or "grams" in record else None)
     except (KeyError, zipfile.BadZipFile) as exc:
         raise ValueError(f"invalid sliced package contents: {exc}") from exc
     return seconds, record
 
 
-@timed("sliced_package_import_s")
-def verify(path, expected, seconds, *, material=None):
-    data = _check_contents(path, seconds, expected=expected, material=material)
-    with tempfile.TemporaryDirectory(prefix="studio-read-", dir=path.parent) as tmp:
+def verify(path, expected, seconds, *, material=None, orca_plate=None):
+    data = _check_contents(path, seconds, expected=expected, material=material, orca_plate=orca_plate)
+    if orca_plate is not None:
+        return data, None
+    with timed("sliced_package_import_s"), tempfile.TemporaryDirectory(prefix="studio-read-", dir=path.parent) as tmp:
         (settings := Path(tmp) / "settings").mkdir()
         result = subprocess.run(
             [str(cli_path().resolve()), "--datadir", str(settings.resolve()),

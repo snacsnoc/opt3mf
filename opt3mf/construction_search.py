@@ -9,7 +9,6 @@ from collections import defaultdict
 from .geometry import _slice_loops, iter_placement_triangles
 from .gcode import _first
 from .search import _first_shell_height, _shell_count, bead_area, wall_pairs, shell_thickness
-from .slicer import round_sparse_density
 
 SPARSE = "Sparse infill"
 DENSE_RASTERS = {
@@ -63,7 +62,7 @@ def topology_reference(settings, measured, stock):
     return None
 
 
-def corrected_density(density, target, measured, prior=None):
+def corrected_density(density, target, measured, prior=None, *, digits: int):
     if not (0 < density < 100 and target > 0 and measured > 0):
         return None
     if prior is None:
@@ -74,7 +73,7 @@ def corrected_density(density, target, measured, prior=None):
         if (density - d) * (measured - v) <= 0:
             return None
         value = density + (target - measured) * (density - d) / (measured - v)
-    value = round_sparse_density(min(99., max(1., value)))
+    value = round(min(99., max(1., value)), digits or None)
     delta = value - density
     if delta * (target - measured) > 0 and round(abs(delta), 12) >= .1:
         return f"{value:g}%"
@@ -394,7 +393,8 @@ def sliced_families(history):
 
 
 class ConstructionSearch:
-    def __init__(self, project, plate, analysis, control, env, protected):
+    def __init__(self, project, plate, analysis, control, env, protected, *, density_digits: int):
+        self.density_digits = density_digits
         self.control, self.env = control, env
         self.config = analysis.config
         self.rasters, self.beads = [], []
@@ -554,7 +554,7 @@ class ConstructionSearch:
                             prior = (_first(orig["recipe"]["settings"], "sparse_infill_density",
                                             _first(stock, "sparse_infill_density")),
                                      orig["volume_by_feature"].get(SPARSE, 0))
-                    corrected = corrected_density(density, target, vol, prior)
+                    corrected = corrected_density(density, target, vol, prior, digits=self.density_digits)
                     if corrected and (stage == 0 or prior):
                         change = -p_motion.get("extrusion_s", 0) * (float(corrected[:-1]) / density - 1)
                         if parent["replay_s"] - change + control["tolerance_s"] < reference["replay_s"]:
@@ -578,7 +578,7 @@ class ConstructionSearch:
             if (settings.keys() & RASTER_KEYS and 5 < density < 100
                     and "sparse_infill_density" not in settings
                     and parent.get("weakest_capacity_ratio") is not None):
-                reduced = round_sparse_density(max(5, density - 2))
+                reduced = round(max(5, density - 2), self.density_digits or None)
                 gain = p_motion.get("extrusion_s", 0) * (1 - reduced / density)
                 if gain > parent["tolerance_s"]:
                     add("construction material tradeoff", {**settings, "sparse_infill_density": f"{reduced:g}%"},

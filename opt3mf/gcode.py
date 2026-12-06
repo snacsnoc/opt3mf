@@ -41,7 +41,7 @@ REVISIT_COMPARISON_LIMIT = 10_000_000
 
 EXTRUDE, TRAVEL, WIPE, RETRACT, UNRETRACT, TOOLCHANGE = range(6)
 
-ROLE_ALIASES = {"Floating vertical shell": "Internal solid infill"}
+ROLE_ALIASES = {"Floating vertical shell": "Internal solid infill", "Internal Bridge": "Bridge"}
 KNOWN_ROLES = {"Inner wall", "Outer wall", "Overhang wall", "Sparse infill", "Internal solid infill",
                "Top surface", "Bottom surface", "Ironing", "Support ironing", "Bridge", "Gap infill",
                "Skirt", "Brim", "Support", "Support interface", "Support transition", "Prime tower",
@@ -868,6 +868,9 @@ def analyze(
         nonlocal min_extruding, min_travel, max_possible_min_extruding, max_accel, max_travel, max_retract
         nonlocal accel, travel_accel, retract_accel, fil_area, load_time, unload_time, prepare_comp
         nonlocal tool_cap, trace_limits, trace_accels
+        # Orca imports Bambu's clearance radius under this name.
+        if "extruder_clearance_radius" in cfg:
+            cfg.setdefault("extruder_clearance_max_radius", cfg["extruder_clearance_radius"])
         limits = _decode_replay_config(cfg, filament)
         max_v[:] = profile_speed[:] = limits.axis_speeds
         max_a[:] = limits.axis_accelerations
@@ -1557,11 +1560,11 @@ def analyze(
             if s.startswith("FEATURE:"):
                 name = s[8:].strip()
                 wall_feature_layer = layer_id
-                new_feat = res._id(res.features, name)
+                rname = ROLE_ALIASES.get(name, name)
+                new_feat = res._id(res.features, rname if name == "Internal Bridge" else name)
                 if new_feat != feat:
                     seam_pending = True
                 feat = new_feat
-                rname = ROLE_ALIASES.get(name, name)
                 # Keep part-layer markers even when their extrusion is missing.
                 if object_start is not None and rname in section_roles:
                     schedule = res.object_layers.setdefault(object_start[1], {})

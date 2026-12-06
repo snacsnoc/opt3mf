@@ -73,12 +73,8 @@ SINGLE_GOAL_BUDGET = 30
 
 
 def _has_filament_changes(result, flush_g):
-    try:
-        plate = next(row for row in json.loads((result.folder / "result.json").read_text())["sliced_plates"] if row["id"] == result.plate)
-        if type(changes := plate["filament_change_times"]) in (int, float) and 0 <= changes < math.inf:
-            return changes > 0
-    except (OSError, TypeError, KeyError, ValueError, StopIteration):
-        pass
+    if result.filament_changes is not None:
+        return result.filament_changes > 0
     has_flush = type(flush_g) in (int, float) and 0 < flush_g < math.inf
     print(f"  Filament-change count unavailable, {'using measured flush extrusion' if has_flush else 'skipping flush trials without measured extrusion'}.")
     return has_flush
@@ -111,12 +107,15 @@ def _bead_summary(gcode):
             "motion_sha256": motion.hexdigest(), "replay_s": gcode.total_s}
 
 
-def _load_baseline(project: Project, plate: int, budget: int, *, repeats: int | None = None, replay=None) -> tuple[SliceResult, dict, dict, dict]:
+def _load_baseline(project: Project, plate: int, budget: int, *, repeats: int, replay=None, orca=False) -> tuple[SliceResult, dict, dict, dict]:
     """Slice baseline, analyze G-code, compute proxies."""
     print(f"[1/{budget}] Slicing baseline...")
     with timed("slice_and_cache_s"):
-        base_result = slicer.slice_bytes(project.data, plate, repeats=repeats or min(2, budget - 1))
+        base_result = slicer.slice_bytes(project.data, plate, repeats=repeats,
+                                         orca=orca)
     print(f"  time={base_result.total_s:.1f}s  grams={base_result.grams:.1f}g  wall={base_result.wall_s:.1f}s  cached={base_result.cached}")
+    if orca and base_result.warning:
+        print(f"  OrcaSlicer warning: {base_result.warning}")
     if base_result.samples > 1:
         print(f"  Baseline slice variation: {base_result.noise_s or 0:.2f}s, {base_result.noise_g or 0:.4f}g")
     if not base_result.gcode_path:
@@ -224,7 +223,7 @@ def _mixed_shell_change(base, candidate, plate, *, reoriented=False):
 
 
 # Bump when the motion analysis or cached summary changes.
-_TOOLPATH_SUMMARY_VERSION = 19
+_TOOLPATH_SUMMARY_VERSION = 20
 
 
 def _capacity_roads_known(gcode):
@@ -949,6 +948,7 @@ class _ExportVerification:
     pending_goals: int
     retry_slots: int
     baseline_slice: SliceResult | None = None
+    orca: bool = False
 
     def remaining_fresh_slices(self):
         return self.budget - self.pending_goals - self.slices_used
@@ -962,6 +962,7 @@ class _ExportVerification:
             else:
                 try:
                     verified = slicer.slice_file(path, plate, use_cache=False,
+                                                 orca=self.orca,
                                                  **({"gcode_dir": gcode_dir} if gcode_dir is not None else {}))
                 except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
                     self.slices_used += 1
@@ -1230,12 +1231,12 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
     baseline_replay = cache(motion.analyze)
     measure_baseline_capacity = (needs_capacity or fast_eligible or multi_balanced
                                  or (not multi_object and "balanced" in goals))
-    baseline_options = {"replay": baseline_replay}
-    if joint:
-        baseline_options["repeats"] = min(2, search_end)
-    base_result, baseline_summary, base_settings, base_bbox = _load_baseline(project, plate, budget, **baseline_options)
+    orca = args.slicer == "orca"
+    baseline_samples = 1 if orca else min(2, search_end if joint else budget - 1)
+    base_result, baseline_summary, base_settings, base_bbox = _load_baseline(
+        project, plate, budget, repeats=baseline_samples, replay=baseline_replay, orca=orca)
+    density_digits = slicer.sparse_density_digits(base_result.version)
     fresh_slices = base_result.runs
-    baseline_samples = baseline_options.get("repeats") or min(2, budget - 1)
     budget_used = max(fresh_slices, min(base_result.samples, baseline_samples))
     if issues := _slice_issues(base_result, base_result.warning):
         raise RuntimeError("baseline rejected: " + ", ".join(issues))
@@ -1740,7 +1741,7 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
 
         try:
             with timed("slice_and_cache_s"):
-                result = slicer.slice_bytes(data, plate, before_fresh=mark_fresh)
+                result = slicer.slice_bytes(data, plate, before_fresh=mark_fresh, orca=orca)
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
             result = exc
         return result, fresh_attempted
@@ -1995,7 +1996,8 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
 
     def try_density_fix(recipe, target_vol, measured_vol, density, *, source, fast_only,
                         parent, parent_replay_s, require_density_edit=False, piece_edits=None):
-        if not (corrected := construction_search.corrected_density(density, target_vol, measured_vol)):
+        if not (corrected := construction_search.corrected_density(
+                density, target_vol, measured_vol, digits=density_digits)):
             return None, None
         assignment = {**recipe, "sparse_infill_density": corrected}
         if piece_edits is not None:
@@ -2751,7 +2753,7 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
         print("Skipped before slicing: " + ", ".join(f"{reason} ({n})" for reason, n in rejected.items()))
 
     raw_output = args.output is not None and args.output.suffix.lower() == ".gcode"
-    verification = _ExportVerification(budget, budget_used, len(goals), retry_slots)
+    verification = _ExportVerification(budget, budget_used, len(goals), retry_slots, orca=orca)
     wall_errors = (ValueError, KeyError, IndexError, OSError, RuntimeError, subprocess.SubprocessError,
                    ArithmeticError, zipfile.BadZipFile, ET.ParseError, EOFError, zlib.error)
 
@@ -2807,7 +2809,7 @@ def _cmd_optimize(args: argparse.Namespace, *, pool=None, processes=None, assess
                 verified, candidate_project, winner, piece=piece_winner, check_flow=winner is not baseline,
                 include_capacity=goal in orientation_goals or "deposited_capacity_pct" in floors,
                 layout=winner["source"] == "plate layout", analysis=analysis, summary=summary,
-                log_prefix="Fresh slice (Studio): ")
+                log_prefix=f"Fresh slice ({'OrcaSlicer' if orca else 'Studio'}): ")
             if metrics is not None and winner is baseline:
                 metrics["stiffness_pct"] = baseline["stiffness_pct"]
             if metrics is not None and local_target is not None and not protected_placements_unchanged(

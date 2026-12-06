@@ -36,7 +36,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         _, provenance = sliced_package.published_provenance(args.project)
         seconds, record = sliced_package.verify_published(project, provenance, args.plate)
         material = "filament verified" if "filament_g" in record else "filament measurements unavailable"
-        print(f"Verified sliced package {args.project} plate 1 (source plate {record['plate']}, {seconds:.1f}s, {material}).")
+        print(f"Verified sliced package {args.project} plate {record['package_plate']} (source plate {record['plate']}, {seconds:.1f}s, {material}).")
         return 0
     input_sha = project.sha256
     if project.kind == "geometry_3mf":
@@ -65,8 +65,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if args.plate not in plates:
             raise ValueError(f"populated plate {args.plate} not found")
         plates = [args.plate]
+    orca = slicer.sliced_by_orca(record or {})
     for plate in plates:
-        result = slicer.slice_bytes(project.data, plate, use_cache=False)
+        result = slicer.slice_bytes(project.data, plate, use_cache=False, orca=orca)
         if record and plate == record["plate"]:
             slicer.check_fresh_slice(result, record)
         elif issues := slicer.slice_issues(result, ""):

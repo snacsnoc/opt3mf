@@ -76,11 +76,11 @@ class ReleaseGates(unittest.TestCase):
         raw = {"sliced_plates": [entry]}
         toolpaths = {b"same": b"G1 X10\n", b"other": b"G1 X20\n"}
 
-        def run(data, plate, timeout):
+        def run(data, plate, timeout, *, orca=False, package=False):
             work = Path(tempfile.mkdtemp(dir=folder))
             (work / "result.json").write_text(json.dumps(raw))
             (work / "plate_1.gcode").write_bytes(toolpaths[data])
-            return work, raw, "", 1.0
+            return work, raw, "", slicer._sample(entry, plate, 1.0)
 
         with (patch.object(slicer, "SLICES_DIR", folder / "cache"),
               patch.object(slicer, "studio_version", return_value="test-version"),
@@ -110,7 +110,7 @@ class ReleaseGates(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "output.3mf"
 
-            def fresh(path, plate, *, use_cache, gcode_dir):
+            def fresh(path, plate, *, use_cache, gcode_dir, orca=False):
                 self.assertFalse(use_cache)
                 (gcode_dir / f"plate_{plate}.gcode").write_text("M83\n")
                 return result(plate, path.read_bytes(), folder=gcode_dir, gcode_compressed=False)

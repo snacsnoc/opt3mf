@@ -198,6 +198,8 @@ def prepare_input(args):
         # printer and filament rather than demanding an installed filament match.
         retargeted = False
     if retargeted:
+        if getattr(args, "slicer", "bambu") == "orca":
+            raise ValueError("printer retargeting requires Bambu Studio. Use a project with the target printer embedded.")
         project = _retarget_project(project, target_printer)
         info = project.info()
     else:

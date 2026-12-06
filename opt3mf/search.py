@@ -8,7 +8,6 @@ from typing import NamedTuple
 
 from .gcode import _first
 from .project import OBJECT_KEYS
-from .slicer import round_sparse_density
 
 A1_MINI_CATALOG = [
     {"key": "bridge_speed", "feature": "Bridge", "scope": "object", "values": ["30", "40", "50", "75", "100"]},
@@ -264,10 +263,10 @@ def raster_trials(motion, resolution_s):
         yield {"sparse_infill_pattern": "rectilinear", "infill_direction": "0"}
 
 
-def raster_density(density, stock_volume, trial_volume):
+def raster_density(density, stock_volume, trial_volume, *, digits: int):
     """First-order density correction to recover missing sparse-road volume."""
     if 0 < trial_volume < .95 * stock_volume and 0 < density < 100:
-        value = round_sparse_density(min(100, density * stock_volume / trial_volume))
+        value = round(min(100, density * stock_volume / trial_volume), digits or None)
         if value > density:
             return f"{value:g}%"
     return None

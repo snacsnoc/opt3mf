@@ -53,6 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", type=Path,
                    help="editable .3mf destination (ordinary goals also support raw .gcode). "
                         "Default: an uppercase goal suffix beside the input, e.g. part_BALANCED.3mf")
+    p.add_argument("--slicer", choices=("bambu", "orca"), default="bambu", help="slicer CLI (default: bambu)")
     p.add_argument("--plate", type=int, default=1, metavar="N", help="plate to optimize (default: 1)")
     p.add_argument("--printer", help="target printer preset (default A1 mini 0.4 for YOLO and geometry imports, embedded printer for other native projects)")
     advanced = p.add_argument_group("Advanced search")
@@ -122,6 +123,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def cmd_optimize(args: argparse.Namespace) -> int:
     jobs = args.jobs
+    if args.slicer == "orca":
+        if args.experimental_toolpaths:
+            raise ValueError("--experimental-toolpaths requires Bambu Studio")
+        args.optimize_inner_walls = False
     if args.yolo:
         from .yolo import optimize
         return optimize(args)

@@ -1,4 +1,4 @@
-"""Run the Bambu Studio CLI and cache slice results."""
+"""Run the slicer CLI and cache slice results."""
 
 from __future__ import annotations
 
@@ -89,15 +89,22 @@ def _executable_stamp(app: Path) -> tuple[int, int, int, int, int]:
 
 
 @lru_cache(maxsize=8)
-def _detect_version(app: Path, stamp: tuple) -> str:
-    for arg in ("--help", "--version"):
+def _detect_version(app: Path, stamp: tuple, *, orca=False) -> str:
+    for arg in (("--help",) if orca else ("--help", "--version")):
         try:
             with tempfile.TemporaryDirectory(prefix="opt3mf-version-") as work:
                 out = subprocess.run([str(app.resolve()), arg], cwd=work, capture_output=True, text=True, timeout=15)
-            if m := _VERSION_RE.search(f"{out.stdout or ''}\n{out.stderr or ''}"):
-                return m.group(1)
+            output = f"{out.stdout or ''}\n{out.stderr or ''}"
+            if orca:
+                match = re.search(r"(?m)^OrcaSlicer[- ]v?(\d[\w.\-]*):", output)
+                if match and "--export-statistics" in output:
+                    return "OrcaSlicer-" + match[1]
+            elif match := _VERSION_RE.search(output):
+                return match[1]
         except (OSError, subprocess.SubprocessError):
             continue
+    if orca:
+        raise RuntimeError("OrcaSlicer CLI must support --export-statistics")
     return _bundle_version(app) or "unknown"
 
 
@@ -115,18 +122,81 @@ def studio_version(app: Path | None = None) -> str:
     return _detect_version(app, _executable_stamp(app))
 
 
-def round_sparse_density(value: float) -> float:
-    """Round a generated density to the active Studio's supported precision."""
-    version = studio_version()
+def sparse_density_digits(version: str) -> int:
     if re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", version) and tuple(map(int, version.split("."))) >= (2, 9, 2, 62):
-        return round(value, 2)
-    return round(value)
+        return 2
+    return 0
 
 
 def cli_path() -> Path:
     if app := find_bambu_studio():
         return app
     raise RuntimeError("Bambu Studio not found. Install Bambu Studio or set BAMBU_STUDIO_CLI env var.")
+
+
+def orca_path() -> Path:
+    if override := os.environ.get("ORCA_SLICER_CLI"):
+        path = Path(override).expanduser()
+        if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+            raise ValueError("ORCA_SLICER_CLI must be an absolute path to an executable file")
+        return path
+    app = Path("/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer")
+    if app.is_file() and os.access(app, os.X_OK):
+        return app
+    if executable := shutil.which("orca-slicer"):
+        return Path(executable)
+    raise RuntimeError("OrcaSlicer not found. Install OrcaSlicer or set ORCA_SLICER_CLI.")
+
+
+def orca_identity() -> tuple[str, str]:
+    app = orca_path().resolve()
+    stamp = _executable_stamp(app)
+    return _detect_version(app, stamp, orca=True), _executable_digest(app, stamp)
+
+
+def sliced_by_orca(record: dict) -> bool:
+    version = record.get("slicer_version")
+    return isinstance(version, str) and version.startswith("OrcaSlicer-")
+
+
+ORCA_PACKAGE = "native.gcode.3mf"
+ORCA_STATISTICS_SCHEMA = 1
+_ORCA_SHELL_MAPPING = 'value "enabled" for ensure_vertical_shell_thickness is not valid, using "ensure_all" instead'
+
+
+def _orca_result(stats: dict, plate: int, log: str = "") -> dict:
+    """Normalize Orca statistics for the shared slice result and cache."""
+    try:
+        if (type(stats["version"]) is not int or stats["version"] != ORCA_STATISTICS_SCHEMA
+                or not stats["generator"].startswith("OrcaSlicer ")
+                or stats["units"]["time"] != "s" or stats["units"]["weight"] != "g"):
+            raise ValueError("unsupported statistics format")
+        summary = stats["summary"]
+        changes = summary["filament_changes"]
+        if type(changes) is not int or changes < 0:
+            raise ValueError("invalid filament change count")
+        total, prepare = summary["time"], summary["prepare_time"]
+        if not _finite(prepare, strict=True) or prepare >= total:
+            raise ValueError("invalid time")
+        filaments = summary["filaments"]
+        if any(type(f["id"]) is not int or f["id"] < 1
+               for f in filaments):
+            raise ValueError("invalid filament")
+        features = {name: values["time"] for name, values in summary["features"].items()}
+        entry = dict(id=plate, total_predication=total, main_predication=total - prepare,
+                     filaments=[dict(id=f["id"], total_used_g=f["weight"]) for f in filaments],
+                     feature_type_times=features, filament_change_times=changes)
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        raise _InvalidSliceResult(f"invalid Orca statistics on plate {plate}: {exc}") from exc
+
+    warnings = re.findall(r"(?im)^.*?\bwarning:\s*([^\r\n]+)", log)
+    # Orca prefixes import warnings with the temporary input path.
+    warnings = [re.sub(r"^.*?\binput\.3mf:\s*", "", w.strip()) for w in warnings]
+    if unexpected := [w for w in warnings if w != _ORCA_SHELL_MAPPING and re.search(
+            r"\bis not valid,\s*using\b|\busing another preset\b|\b(?:settings|presets?)\b.*\breplaced\b", w, re.I)]:
+        raise RuntimeError(f"OrcaSlicer warning on plate {plate}: " + "; ".join(unexpected))
+    entry["warning_message"] = "\n".join(dict.fromkeys(warnings))
+    return {"sliced_plates": [entry]}
 
 
 @dataclass
@@ -153,6 +223,7 @@ class SliceResult:
     gcode_sha256: str | None = None
     gcode_compressed: bool | None = None
     native_diagnostics: dict = field(default_factory=dict)
+    filament_changes: int | float | None = None
 
     @property
     def support_s(self) -> float:
@@ -208,6 +279,8 @@ def _validated_filament_grams(entry: dict, plate: int) -> dict[int, float]:
         if "total_used_g" not in f:
             fail(f"filaments[{i}] missing 'total_used_g'")
         try:
+            if isinstance(f["total_used_g"], bool):
+                raise ValueError
             grams = float(f["total_used_g"])
         except (TypeError, ValueError):
             fail(f"filaments[{i}] total_used_g '{f['total_used_g']}' is not numeric")
@@ -221,7 +294,10 @@ def _validated_filament_grams(entry: dict, plate: int) -> dict[int, float]:
 
 def _sample(entry: dict, plate: int, wall_s: float) -> tuple[dict, dict[int, float]]:
     try:
-        total_s = float(entry["total_predication"])
+        total = entry["total_predication"]
+        if isinstance(total, bool):
+            raise ValueError
+        total_s = float(total)
     except (KeyError, TypeError, ValueError) as exc:
         raise _InvalidSliceResult(f"invalid slice metrics on plate {plate}") from exc
     filaments = _validated_filament_grams(entry, plate)
@@ -236,7 +312,8 @@ def _sample(entry: dict, plate: int, wall_s: float) -> tuple[dict, dict[int, flo
         for name, value in features.items():
             if isinstance(value, bool) or not _finite(seconds := float(value)):
                 raise ValueError
-            feature_s[name] = seconds
+            name = "Bridge" if name == "Internal Bridge" else name
+            feature_s[name] = feature_s.get(name, 0.0) + seconds
     except (TypeError, ValueError, OverflowError) as exc:
         raise _InvalidSliceResult(f"invalid feature times on plate {plate}") from exc
     return {"total_s": total_s, "grams": grams, "wall_s": round(wall_s, 2),
@@ -253,16 +330,15 @@ def _restore_warnings(result: dict, plate: int, log: str) -> None:
     entry["warning_message"] = "\n".join(dict.fromkeys([*filter(None, messages), *warning.splitlines()]))
 
 
-def _from_result(result: dict, plate: int, sha: str, wall_s: float, cached: bool, folder: Path | None,
-                 samples: list[dict], version: str | None = None, runs: int = 0) -> SliceResult:
-    if folder is not None and (log_path := folder / "cli.log").is_file():
+def _from_result(result: dict, plate: int, sha: str, cached: bool, folder: Path | None,
+                 measurement: tuple[dict, dict[int, float]], version: str) -> SliceResult:
+    if cached and folder is not None and (log_path := folder / "cli.log").is_file():
         _restore_warnings(result, plate, log_path.read_text())
     entry = _plate_entry(result, plate)
-    totals = [x["total_s"] for x in samples]
-    masses = [x["grams"] for x in samples] if len(samples) > 1 else []
-    measured, filament_data = _sample(entry, plate, wall_s)
+    measured, filament_data = measurement
     total_s = measured["total_s"]
     warning = entry.get("warning_message") or ""
+    changes = entry.get("filament_change_times")
     def native_number(value):
         return value >= 0 if type(value) is int else type(value) is float and _finite(value)
 
@@ -278,14 +354,22 @@ def _from_result(result: dict, plate: int, sha: str, wall_s: float, cached: bool
         plate=plate, total_s=total_s, model_s=float(entry.get("main_predication", total_s) or total_s),
         grams=measured["grams"], feature_s=measured["feature_s"],
         objects=[{"name": o.get("name"), "bbox": o.get("bbox")} for o in entry.get("objects", [])],
-        sha256=sha, return_code=0, wall_s=wall_s, cached=cached,
+        sha256=sha, return_code=0, wall_s=measured["wall_s"], cached=cached,
         warning=warning if isinstance(warning, str) else json.dumps(warning, sort_keys=True),
-        folder=folder, samples=len(samples), noise_s=(max(totals) - min(totals)) if len(totals) > 1 else None,
-        noise_g=max(masses) - min(masses) if len(masses) > 1 else None,
-        filament_g=filament_data, version=version, runs=runs, native_diagnostics=native,
+        folder=folder, filament_g=filament_data, version=version, native_diagnostics=native,
+        filament_changes=changes if _finite(changes, strict=True) else None,
         replaced_by_presets=(result.get("settings_replaced_by_presets")
                              or entry.get("settings_replaced_by_presets") or []),
     )
+
+
+def _with_samples(result: SliceResult, samples: list[dict], runs: int) -> SliceResult:
+    result.samples, result.runs = len(samples), runs
+    if len(samples) > 1:
+        times = [s["total_s"] for s in samples]
+        grams = [s["grams"] for s in samples]
+        result.noise_s, result.noise_g = max(times) - min(times), max(grams) - min(grams)
+    return result
 
 
 def cache_folder_name(data: bytes, plate: int, version: str, *, sha: str | None = None) -> str:
@@ -389,20 +473,21 @@ def _with_application_tag(data: bytes) -> bytes | None:
     return buf.getvalue()
 
 
-def _run_cli(data: bytes, plate: int, timeout: float) -> tuple[Path, dict, str, float]:
+def _run_cli(data: bytes, plate: int, timeout: float, *, orca=False, package=False) -> tuple[Path, dict, str, tuple[dict, dict[int, float]]]:
     SLICES_DIR.mkdir(parents=True, exist_ok=True)
-    app = cli_path()
-    if not app.exists():
-        raise RuntimeError(f"Bambu Studio not found at {app}")
+    app = orca_path() if orca else cli_path()
     work = Path(tempfile.mkdtemp(prefix="work-", dir=SLICES_DIR))
     try:
         src, data_dir = work / "input.3mf", work / "settings"
-        src.write_bytes(_with_application_tag(data) or data)
+        src.write_bytes(data if orca else (_with_application_tag(data) or data))
         data_dir.mkdir()
+        flags = ["--export-statistics", "--strict", "--allow-newer-file"] if orca else []
+        if package:
+            flags.extend(["--export-3mf", ORCA_PACKAGE])
         processes = slice_processes.get()
         with (nullcontext() if processes else timed("slicer_launch_s")):
             popen = (processes.start if processes else subprocess.Popen)(
-                [str(app.resolve()), "--datadir", str(data_dir), "--slice", str(plate), "--outputdir", str(work), str(src)],
+                [str(app.resolve()), "--datadir", str(data_dir), "--slice", str(plate), "--outputdir", str(work), *flags, str(src)],
                 cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
         t0 = time.monotonic()
@@ -420,26 +505,36 @@ def _run_cli(data: bytes, plate: int, timeout: float) -> tuple[Path, dict, str, 
             if processes is not None:
                 processes.finished(popen)
         log, rpath, wall = (out or "") + (err or ""), work / "result.json", time.monotonic() - t0
-        if popen.returncode < 0 and not rpath.exists():
-            raise RuntimeError(f"slicing plate {plate} was stopped")
-        if not rpath.exists():
-            raise RuntimeError(f"Bambu Studio wrote no result (exit {popen.returncode}): {_tail(log)}")
+        engine = "OrcaSlicer" if orca else "Bambu Studio"
+        result_path = work / f"plate_{plate}.statistics.json" if orca else rpath
+        if orca and popen.returncode:
+            raise RuntimeError(f"OrcaSlicer failed on plate {plate} (exit {popen.returncode}): {_tail(log)}")
+        if not result_path.exists():
+            if popen.returncode < 0:
+                raise RuntimeError(f"slicing plate {plate} was stopped")
+            raise RuntimeError(f"{engine} wrote no result (exit {popen.returncode}): {_tail(log)}")
         try:
-            result = json.loads(rpath.read_text())
+            result = json.loads(result_path.read_text())
         except (OSError, ValueError) as exc:
-            raise RuntimeError(f"invalid result.json on plate {plate}") from exc
-        if not isinstance(result, dict):
-            raise _InvalidSliceResult(f"invalid result.json on plate {plate}: expected an object")
-        if popen.returncode != 0 or result.get("return_code", 0) != 0:
-            raise RuntimeError(f"Bambu Studio failed on plate {plate}: {result.get('error_string')} {_tail(log)}")
-        _restore_warnings(result, plate, log)
-        rpath.write_text(json.dumps(result))
-        _sample(_plate_entry(result, plate), plate, wall)
+            raise RuntimeError(f"invalid {result_path.name} on plate {plate}") from exc
+        if orca:
+            result = _orca_result(result, plate, log)
+            result_path.unlink()
+        else:
+            if not isinstance(result, dict):
+                raise _InvalidSliceResult(f"invalid result.json on plate {plate}: expected an object")
+            if popen.returncode != 0 or result.get("return_code", 0) != 0:
+                raise RuntimeError(f"Bambu Studio failed on plate {plate}: {result.get('error_string')} {_tail(log)}")
+            _restore_warnings(result, plate, log)
+        measurement = _sample(_plate_entry(result, plate), plate, wall)
         if not _nonempty_file(work / f"plate_{plate}.gcode"):
-            raise RuntimeError(f"Bambu Studio wrote no G-code for plate {plate}")
+            raise RuntimeError(f"{engine} wrote no G-code for plate {plate}")
+        if package and not _nonempty_file(work / ORCA_PACKAGE):
+            raise RuntimeError(f"{engine} wrote no sliced package for plate {plate}")
+        rpath.write_text(json.dumps(result))
         src.unlink()
         shutil.rmtree(data_dir, ignore_errors=True)
-        return work, result, log, wall
+        return work, result, log, measurement
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
         raise
@@ -447,19 +542,21 @@ def _run_cli(data: bytes, plate: int, timeout: float) -> tuple[Path, dict, str, 
 
 def slice_bytes(data: bytes, plate: int, *, use_cache: bool = True, repeats: int = 1,
                 timeout: float = 1800, gcode_dir: Path | None = None, cache_only: bool = False,
-                before_fresh=None) -> SliceResult | None:
+                before_fresh=None, orca=False, package=False) -> SliceResult | None:
     if repeats < 1:
         raise ValueError("at least one slice is required")
-    sha, version = hashlib.sha256(data).hexdigest(), studio_version()
+    if package and (not orca or use_cache or cache_only or gcode_dir is None or repeats != 1):
+        raise ValueError("native package export requires one fresh Orca slice and a destination")
+    sha = hashlib.sha256(data).hexdigest()
+    version, executable = orca_identity() if orca else (studio_version(), None)
 
-    def repeat_sample(result: dict, first: dict, wall: float) -> dict:
+    def repeat_sample(result: dict, first: dict, measurement, expected) -> dict:
         entry, first_entry = _plate_entry(result, plate), _plate_entry(first, plate)
         if (w := entry.get("warning_message") or "") and w != (first_entry.get("warning_message") or ""):
             raise RuntimeError(f"new warning on repeated slice of plate {plate}: {w}")
         if subs := (result.get("settings_replaced_by_presets") or entry.get("settings_replaced_by_presets")):
             raise RuntimeError(f"settings replaced by presets on repeated slice of plate {plate}: {subs}")
-        sample, actual = _sample(entry, plate, wall)
-        expected = _validated_filament_grams(first_entry, plate)
+        sample, actual = measurement
         if actual.keys() != expected.keys():
             raise RuntimeError(f"filament IDs changed on repeated slice of plate {plate}")
         return sample
@@ -467,31 +564,37 @@ def slice_bytes(data: bytes, plate: int, *, use_cache: bool = True, repeats: int
     def run_fresh():
         if before_fresh is not None:
             before_fresh()
-        return _run_cli(data, plate, timeout)
+        return _run_cli(data, plate, timeout, orca=orca, package=package)
 
-    def add_repeat(samples: list[dict], first: dict) -> None:
-        work, current, _, wall = run_fresh()
+    def add_repeat(samples: list[dict], first: dict, filaments) -> None:
+        work, current, _, measurement = run_fresh()
         try:
-            samples.append(repeat_sample(current, first, wall))
+            samples.append(repeat_sample(current, first, measurement, filaments))
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
     if not use_cache and not cache_only:
-        work, result, _, wall = run_fresh()
+        work, result, _, measurement = run_fresh()
         try:
-            samples = [_sample(_plate_entry(result, plate), plate, wall)[0]]
+            samples = [measurement[0]]
             if gcode_dir is not None:
                 shutil.copyfile(work / f"plate_{plate}.gcode", gcode_dir / f"plate_{plate}.gcode")
+            if package:
+                shutil.move(work / ORCA_PACKAGE, gcode_dir / ORCA_PACKAGE)
         finally:
             shutil.rmtree(work, ignore_errors=True)
         while len(samples) < repeats:
-            add_repeat(samples, result)
-        measured = _from_result(result, plate, sha, samples[0]["wall_s"], False, gcode_dir, samples, version, repeats)
+            add_repeat(samples, result, measurement[1])
+        measured = _from_result(result, plate, sha, False, gcode_dir, measurement, version)
         measured.gcode_compressed = False
-        return measured
+        return _with_samples(measured, samples, repeats)
 
-    app = cli_path().resolve()
-    folder = SLICES_DIR / cache_folder_name(data, plate, f"{version}-{_executable_digest(app, _executable_stamp(app))}", sha=sha)
+    if orca:
+        cache_identity = f"orca-result-2-statistics-{ORCA_STATISTICS_SCHEMA}-{version}-{executable}"
+    else:
+        app = cli_path().resolve()
+        cache_identity = f"{version}-{_executable_digest(app, _executable_stamp(app))}"
+    folder = SLICES_DIR / cache_folder_name(data, plate, cache_identity, sha=sha)
     SLICES_DIR.mkdir(parents=True, exist_ok=True)
     with (SLICES_DIR / f".{folder.name}.lock").open("a") as lock:
         if (processes := slice_processes.get()) is None:
@@ -508,7 +611,8 @@ def slice_bytes(data: bytes, plate: int, *, use_cache: bool = True, repeats: int
                     and isinstance(saved, list) and saved
                     and all(_finite(s[k], positive=True) for s in saved for k in ("total_s", "grams"))
                     and all(_finite(s["wall_s"]) for s in saved)):
-                checked = _from_result(result, plate, sha, saved[0]["wall_s"], True, folder, saved, version)
+                measurement = _sample(_plate_entry(result, plate), plate, saved[0]["wall_s"])
+                checked = _from_result(result, plate, sha, True, folder, measurement, version)
                 if (gcode := checked.gcode_path) and checked.total_s == saved[0]["total_s"] and checked.grams == saved[0]["grams"]:
                     gcode_sha = meta["gcode_sha256"]
                     read_verified_gcode(gcode, gcode_sha, read=False)
@@ -523,7 +627,7 @@ def slice_bytes(data: bytes, plate: int, *, use_cache: bool = True, repeats: int
         if cache_only and len(samples) < repeats:
             return None
         if not cached:
-            work, result, log, wall = run_fresh()
+            work, result, log, measurement = run_fresh()
             try:
                 result_bytes, gcode, content = (work / "result.json").read_bytes(), work / f"plate_{plate}.gcode", hashlib.sha256()
                 with open(gcode, "rb") as fi, gzip.open(work / f"plate_{plate}.gcode.gz", "wb", compresslevel=1) as fo:
@@ -533,7 +637,7 @@ def slice_bytes(data: bytes, plate: int, *, use_cache: bool = True, repeats: int
                 gcode_sha = content.hexdigest()
                 gcode.unlink()
                 (work / "cli.log").write_text(log)
-                samples.append(_sample(_plate_entry(result, plate), plate, wall)[0])
+                samples.append(measurement[0])
                 if folder.exists():
                     shutil.rmtree(folder)
                 os.replace(work, folder)
@@ -541,17 +645,16 @@ def slice_bytes(data: bytes, plate: int, *, use_cache: bool = True, repeats: int
                 shutil.rmtree(work, ignore_errors=True)
 
         while len(samples) < repeats:
-            add_repeat(samples, result)
+            add_repeat(samples, result, measurement[1])
         if len(samples) != previous_samples:
             write_json_atomic(meta_path, {
                 "schema": 4, "sha256": sha, "result_sha256": hashlib.sha256(result_bytes).hexdigest(),
                 "plate": plate, "version": version, "gcode_sha256": gcode_sha,
                 "created": time.time(), "samples": samples,
             })
-        measured = _from_result(result, plate, sha, samples[0]["wall_s"], cached, folder, samples,
-                                version, len(samples) - previous_samples)
+        measured = checked if cached else _from_result(result, plate, sha, False, folder, measurement, version)
         measured.gcode_sha256, measured.gcode_compressed = gcode_sha, compressed
-        return measured
+        return _with_samples(measured, samples, len(samples) - previous_samples)
 
 
 def slice_file(path: str | os.PathLike, plate: int, **kw) -> SliceResult:
