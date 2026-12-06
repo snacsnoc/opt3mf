@@ -187,7 +187,7 @@ def _road_samples(a, i):
     return length, n, ((x0 + dx * (s + 0.5) / n, y0 + dy * (s + 0.5) / n) for s in range(n))
 
 
-def solid_backing(a, *, limits=None):
+def solid_backing(a, *, limits=None, failed_bridge_layer=None):
     """Measure unbacked runs, stopping once either publication limit is exceeded."""
     solid = set(SOLID)
     part, supports, targets = defaultdict(list), defaultdict(list), defaultdict(list)
@@ -263,6 +263,9 @@ def solid_backing(a, *, limits=None):
                     worst = max(worst, span)
                 longest[bridge] = max(longest[bridge], worst * step)
                 if limits is not None and longest[bridge] > limits[bridge]:
+                    if (bridge and failed_bridge_layer is not None
+                            and 0 < (height := a.layers[a.layer[i]].get("h") or 0) < math.inf):
+                        failed_bridge_layer.append((z, height))
                     break
             # A road can back its neighbors only after its own backing is established.
             if bridge or not worst:

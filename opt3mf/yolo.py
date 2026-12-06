@@ -22,6 +22,7 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 from functools import cache, partial
+from inspect import signature as inspect_signature
 from itertools import chain, product
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -1869,8 +1870,8 @@ def run_search(
         cooling_taus, cooling_runs = thermal.matched_cooling(entries)
 
     @timed("fresh_assessment_s")
-    def publishable(row):
-        state = build_recipe(row["recipe"])
+    def publishable(row, state=None):
+        state = state or build_recipe(row["recipe"])
         if row["sha256"] != state.sha256:
             raise ValueError("recipe produced a different editable project")
         if row is control:
@@ -2053,9 +2054,10 @@ def run_search(
     best_editable, retained = None, printable is not None
     backing_checks = {}
     stock_backing_key = control["deposition_sha256"], _first(baseline.config, "support_top_z_distance")
+    locate_failed_bridge = orca and single and "failed_bridge_layer" in inspect_signature(quality.solid_backing).parameters
 
     @timed("solid_backing_s")
-    def backing_issue(analysis, row):
+    def backing_issue(analysis, row, *, failed_bridge_layer=None):
         key = row["deposition_sha256"], row["support_top_z_distance"]
         if key == stock_backing_key:
             return None
@@ -2064,7 +2066,8 @@ def run_search(
         stock = backing_checks[stock_backing_key]
         tolerance = max(0.5, _first(baseline.config, "nozzle_diameter"))
         if key not in backing_checks:
-            backing_checks[key] = quality.solid_backing(analysis, limits=tuple(span + tolerance for span in stock))
+            location = {"failed_bridge_layer": failed_bridge_layer} if locate_failed_bridge else {}
+            backing_checks[key] = quality.solid_backing(analysis, limits=tuple(span + tolerance for span in stock), **location)
         return _solid_backing_regression(stock, backing_checks[key], tolerance)
 
     @timed("publication_decision_s")
@@ -2140,12 +2143,33 @@ def run_search(
         try:
             state, verified, a, trace, row = publishable(row)
             if proposal is not control:
+                failed_bridge_layer = []
                 issue = _bridge_start_regression(control, row)
-                if not issue and (issue := backing_issue(a, row)):
+                if not issue and (issue := backing_issue(a, row, failed_bridge_layer=failed_bridge_layer)):
                     failed_backing.add((row["deposition_sha256"], row["support_top_z_distance"]))
                 if issue:
                     proposal["fresh_bridge_rejection"] = issue
-                    raise ValueError(issue)
+                    if (not failed_bridge_layer or "repair" in row["recipe"] or saved.get("backing_repair_attempted")
+                            or saved["used"] + 1 >= native_budget
+                            or (printable is not None and row["score"] <= printable[0]["score"])):
+                        raise ValueError(issue)
+                    oid = selected[0][0]
+                    if ("infill_wall_overlap" in state.object_overrides(oid)
+                            or not 0 <= _first(a.config, "infill_wall_overlap") < 30):
+                        raise ValueError(issue)
+                    z, height = failed_bridge_layer[0]
+                    recipe = {**row["recipe"], "repair": {"kind": "anchored bridge backing",
+                              "overlap": {oid: [max(0.0, z - 3 * height), z + 0.02, "30%"]}}}
+                    repaired = build_recipe(recipe)
+                    saved["backing_repair_attempted"] = True
+                    failed_finalists.add(proposal["sha256"])
+                    print(f"  Trying 30% infill-wall overlap around the unbacked bridge at Z {z:g} mm.", flush=True)
+                    proposal = dict(recipe=recipe, sha256=repaired.sha256, family="bridge backing repair",
+                                    warning=row["warning"], slicer_version=row["slicer_version"],
+                                    filament_g=row["filament_g"], backing_repair_parent_sha256=row["sha256"])
+                    state, verified, a, trace, row = publishable(proposal, repaired)
+                    if issue := _bridge_start_regression(control, row) or backing_issue(a, row):
+                        raise ValueError(issue)
             if (not _lost_component_evidence(control, row)
                     and (best_editable is None or row["score"] > best_editable[0]["score"])):
                 best_editable = (row, state, verified)
@@ -2190,8 +2214,8 @@ def run_search(
                 print(f"  Publication failed for {row['family']}: {issue}", flush=True)
             failed = bool(issue)
         except ERRORS as exc:
-            record_failure({"family": row["family"], "sha256": row["sha256"], "reason": str(exc)}, deduplicate=True)
-            print(f"  Publication failed for {row['family']}: {exc}", flush=True)
+            record_failure({"family": proposal["family"], "sha256": proposal["sha256"], "reason": str(exc)}, deduplicate=True)
+            print(f"  Publication failed for {proposal['family']}: {exc}", flush=True)
         if failed:
             failed_finalists.add(proposal["sha256"])
     if can_try_paths and printable and not publication_pending and saved.get("custom_used", 0) < custom_reserve:
