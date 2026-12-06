@@ -15,7 +15,7 @@ I started `opt3mf` shortly after getting my first printer recently. I was changi
 
 *I've only tested opt3mf on my A1 mini with a 0.4 mm nozzle. The code still has A1 mini defaults and hard-coded motion limits. Use `--printer` to select another Studio preset. PRs for other printers are welcome.*
 
-macOS with Bambu Studio `02.09.02.62`, use Python 3.11+
+macOS, Python 3.11+, Bambu Studio `02.09.02.62` (default) or OrcaSlicer 2.5+
 
 Install from this repo:
 
@@ -29,8 +29,11 @@ Save a Bambu Studio project as `project.3mf`, or start from an STL:
 
 ```sh
 opt3mf optimize project.3mf # default is --goal balanced
+opt3mf optimize project.3mf --slicer orca # or use OrcaSlicer
 opt3mf verify project_BALANCED.3mf
 ```
+
+Orca sliced 2.3× faster than Bambu Studio on one plate (median of 3 runs, YMMV)
 
 Use `project_BALANCED.3mf` in Studio to slice and print. Use `-o` to name the output and `--goal` to choose a goal from the table below.
 
