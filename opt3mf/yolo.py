@@ -22,7 +22,6 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 from functools import cache, partial
-from inspect import signature as inspect_signature
 from itertools import chain, product
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -617,26 +616,24 @@ def set_yield(row, entries, hashes, plate, gcode_sha=None, *, native=False):
 def rank_finalists(rows, limit=4, *, progress=False, bridge_control=None):
     """Shortlist distinct deposited constructions from measured search results."""
     order = sorted((r for r in rows if "score" in r), key=lambda r: (-r["score"], r["grams"], r["sha256"]))
-    finalists, representatives, eligible = [], {}, 0
+    finalists, alternates, representatives = [], {}, {}
     for index, row in enumerate(order, 1):
         if progress:
-            print(f"  Checking finalist {index}/{len(order)} — {eligible} geometry-checked", flush=True)
-        if issue := _bridge_start_regression(bridge_control, row):
-            trial = dict(sha256=row["sha256"], native_score=row["score"], score=row["score"],
-                         status="unavailable" if issue == "unmeasured bridge starts" else "bridge_rejected", reason=issue)
-        else:
+            print(f"  Checking finalist {index}/{len(order)} — {len(representatives)} geometry-checked", flush=True)
+        issue = _bridge_start_regression(bridge_control, row)
+        if issue and issue != "unmeasured bridge starts":
+            row["search_bridge_rejection"] = issue
+            continue
+        if not issue:
             identity = (row["geometry_checks"]["signature"], row["support_top_z_distance"])
-            trial = dict(sha256=row["sha256"], score=row["score"], status="completed",
-                         toolpath_identity=identity)
-        if trial["status"] == "completed" and (identity := trial.get("toolpath_identity")):
             representative = representatives.setdefault(identity, row["sha256"])
             if representative != row["sha256"]:
-                trial = {**trial, "status": "equivalent_toolpath", "representative_sha256": representative}
-        finalists.append((row, trial))
-        eligible += trial["status"] == "completed"
-        if eligible == limit:
+                alternates.setdefault(representative, row)
+                continue
+        finalists.append(row)
+        if len(representatives) == limit:
             break
-    return finalists
+    return finalists, alternates
 
 
 def _construction_key(recipe):
@@ -662,15 +659,6 @@ def _stock_motion_fallback(rows, control, incumbent, tried):
                 and r.get("geometry_feasible") and not _bridge_start_regression(control, r)
                 and _construction_key(r["recipe"]) == stock),
                key=lambda r: (-r["score"], r["grams"], r["sha256"]), default=None)
-
-
-def _finalist_alternates(shortlisted, failed):
-    seen = set()
-    for row, trial in shortlisted:
-        representative = trial.get("representative_sha256")
-        if representative in failed and representative not in seen:
-            seen.add(representative)
-            yield row
 
 
 def _placement_comparison(project, input_sha, plate, baseline, objects, stock=None):
@@ -707,9 +695,13 @@ def _by_object(row):
 def objective_rank(control, row):
     if reference := _by_object(control):
         pieces = _by_object(row) or {}
-        pairs = [(b, c) for oid, piece in sorted(reference.items())
-                 for b, c in zip(piece["sections"], pieces[oid]["sections"] if oid in pieces
-                                 else [None] * len(piece["sections"]), strict=True)]
+        pairs = []
+        for oid, piece in sorted(reference.items()):
+            child = pieces.get(oid, {})
+            sections = child.get("sections") or ()
+            if len(sections) != len(piece["sections"]) or child.get("load_cases") != piece.get("load_cases"):
+                sections = [None] * len(piece["sections"])
+            pairs.extend(zip(piece["sections"], sections, strict=True))
         ranked = rank({**control, "sections": [a for a, _ in pairs]}, {**row, "sections": [b for _, b in pairs]})
         if ranked["weakest_capacity_ratio"] is not None:
             ranked["structural_evidence"] = "per-placement section proxy"
@@ -757,9 +749,15 @@ def _bridge_start_regression(control, candidate):
     return f"unsupported bridge starts increased from {counts[0]} to {counts[1]}" if counts[1] > counts[0] else None
 
 
-def _solid_backing_regression(control, candidate, tolerance):
-    for label, before, after in zip(("solid", "anchored bridge"), control, candidate):
-        if after > before + tolerance:
+def _backing_limits(stock, nozzle, split_ends):
+    tolerance = max(0.5, nozzle)
+    return tuple(max(span + tolerance, 20.0 if split_ends and i else 0.0)
+                 for i, span in enumerate(stock))
+
+
+def _solid_backing_regression(control, candidate, limits):
+    for label, before, after, limit in zip(("solid", "anchored bridge", "start-only bridge"), control, candidate, limits):
+        if after > limit:
             return f"unsupported {label} run increased from {before:.2f} to {after:.2f} mm"
     return None
 
@@ -939,6 +937,30 @@ def _measure_deposition(result, recipe, state, analysis, fingerprint, context, c
     if not context["single"]:
         measured.update(placement_evidence(cache["piece_compare"], cache["piece_error"], state, analysis))
     return measured
+
+
+def _bridge_repair(project, state, row, analysis, context):
+    if "repair" in row["recipe"] or not (site := row.get("backing_failure_site")):
+        return None
+    plate, single, orca = context["plate"], context["single"], context["orca"]
+    z, height, *road = site
+    oid = context["single_oid"]
+    if not single and len(road) == 2 and _by_object(row):
+        first, last = road
+        oid = next((obj for obj, spans in analysis.placement_road_spans.items()
+                    if any(span.start <= first <= last < span.stop for span in spans)), None)
+    if oid is None or oid not in construction_repair.editable_placements(state, plate):
+        return None
+    overrides = state.object_overrides(oid)
+    if (orca or not single) and "infill_wall_overlap" not in overrides and 0 <= _first(state.print_settings, "infill_wall_overlap") < 30:
+        return {"kind": "anchored bridge backing",
+                "overlap": {oid: [max(0.0, z - 3 * height), z + 0.02, "30%"]}}, "30% infill-wall overlap"
+    if context["floor_repair"] and "layer_height" in row["recipe"].get("settings", {}):
+        floor_layers = sum(0 < layer["z"] < z - 0.002 for layer in analysis.layers)
+        if (not {"bottom_shell_layers", "bottom_shell_thickness"}.intersection(project.object_overrides(oid))
+                and 0 < floor_layers - _first({**state.print_settings, **overrides}, "bottom_shell_layers") <= 3):
+            return {"kind": "bridge floor backing", "bottom_layers": {oid: str(floor_layers)}}, f"{floor_layers} bottom layers"
+    return None
 
 
 def _search_measurement(result, recipe, state, context, cache):
@@ -1683,6 +1705,38 @@ def run_search(
             state = None
         return row, state, signature
 
+    nozzle = _first(baseline.config, "nozzle_diameter")
+    nozzle_count = len(baseline.config.get("nozzle_diameter", "").split(","))
+    split_ends = all(_tool_setting(baseline.config, "nozzle_diameter", i, 0) == 0.4 for i in range(nozzle_count))
+
+    worker_context.update(orca=orca, single_oid=selected[0][0] if single else None,
+                          floor_repair=single and global_ok and not protected)
+    stock_backing = None
+
+    @timed("solid_backing_s")
+    def check_backing(analysis, row):
+        nonlocal stock_backing
+        row.pop("experimental_bridge_spans_mm", None)
+        row.pop("backing_failure_site", None)
+        if issue := _bridge_start_regression(control, row):
+            return issue
+        identity = row["deposition_sha256"], row["support_top_z_distance"]
+        if identity == (control["deposition_sha256"], control["support_top_z_distance"]):
+            return None
+        if stock_backing is None:
+            stock = quality.solid_backing(baseline, split_bridge_ends=split_ends)
+            stock_backing = stock, _backing_limits(stock, nozzle, split_ends)
+        stock, limits = stock_backing
+        sites = []
+        spans = quality.solid_backing(analysis, limits=limits, failed_bridge_layer=sites, split_bridge_ends=split_ends)
+        issue = _solid_backing_regression(stock, spans, limits)
+        if issue and sites:
+            row["backing_failure_site"] = sites[0]
+        if not issue and split_ends and any(after > before + 0.5 for after, before in zip(spans[1:], stock[1:])):
+            row["experimental_bridge_spans_mm"] = {"both_ends": spans[1], "start_only": spans[2]}
+        return issue
+
+
     assessment_pool = None
     if pool is not None:
         worker_context["quality_geometry"] = run_stats.get()["geometry"].copy()
@@ -1805,6 +1859,7 @@ def run_search(
                 yield (*prepared, future.result)
 
     evaluated = {r["sha256"] for r in history if "gcode_sha256" in r}
+
     for row, state, signature, collect in dispatch_trials():
         if state is None:
             history.append(row)
@@ -1890,13 +1945,6 @@ def run_search(
                 raise ValueError("replay source differs from the original toolpath")
         return final, seconds, motion, edits
 
-    shortlist_rows = [row for row in capacity_eligible(history)
-                      if "score" in row and not _unsupported_flow(row, env, control)]
-    _save_checkpoint(checkpoint, saved)
-    shortlisted = ([] if publication_pending
-                   else rank_finalists(shortlist_rows, progress=True, bridge_control=control))
-    order = [r for r, v in shortlisted if v["status"] in ("completed", "unavailable")]
-    order.insert(0, control)
     fresh_scores = saved.setdefault("fresh_scores", [])
     rejected_geometry = set(saved.get("rejected_geometry", []))
 
@@ -1904,8 +1952,7 @@ def run_search(
         cooling_taus, cooling_runs = thermal.matched_cooling(entries)
 
     @timed("fresh_assessment_s")
-    def publishable(row, state=None):
-        state = state or build_recipe(row["recipe"])
+    def publishable(row, state):
         if row["sha256"] != state.sha256:
             raise ValueError("recipe produced a different editable project")
         if row is control:
@@ -1941,7 +1988,9 @@ def run_search(
             saved["rejected_geometry"] = sorted(rejected_geometry)
             _save_checkpoint(checkpoint, saved)
             raise
-        return state, verified, a, trace, {**row, **fresh, "fresh_rescored": True, "geometry_checks": evidence}
+        measured = {**row, **fresh, "fresh_rescored": True, "geometry_checks": evidence}
+        issue = check_backing(a, measured) if row is not control else None
+        return verified, a, trace, measured, issue
 
     regional_strategies = (*path_strategies.REGIONAL_STRATEGIES, path_strategies.HOLE_INFILL)
     custom_trials = [dict(strategy=name, status="skipped", reason=path_skip)
@@ -2034,7 +2083,7 @@ def run_search(
                     trial["publication_screen"] = "below independently verified joint score"
                     continue
                 if issue := (_unsupported_flow(child, env, control) or _lost_component_evidence(control, child)
-                             or _bridge_start_regression(control, child) or backing_issue(a, child)):
+                             or check_backing(a, child)):
                     trial.update(status="package rejected", reason=issue)
                     continue
                 if thermal_base is None:
@@ -2086,24 +2135,6 @@ def run_search(
                 ) if stock_r is not None and stock_r > 0 and measured is None]
 
     best_editable, retained = None, printable is not None
-    backing_checks = {}
-    stock_backing_key = control["deposition_sha256"], _first(baseline.config, "support_top_z_distance")
-    locate_failed_bridge = orca and single and "failed_bridge_layer" in inspect_signature(quality.solid_backing).parameters
-
-    @timed("solid_backing_s")
-    def backing_issue(analysis, row, *, failed_bridge_layer=None):
-        key = row["deposition_sha256"], row["support_top_z_distance"]
-        if key == stock_backing_key:
-            return None
-        if stock_backing_key not in backing_checks:
-            backing_checks[stock_backing_key] = quality.solid_backing(baseline)
-        stock = backing_checks[stock_backing_key]
-        tolerance = max(0.5, _first(baseline.config, "nozzle_diameter"))
-        if key not in backing_checks:
-            location = {"failed_bridge_layer": failed_bridge_layer} if locate_failed_bridge else {}
-            backing_checks[key] = quality.solid_backing(analysis, limits=tuple(span + tolerance for span in stock), **location)
-        return _solid_backing_regression(stock, backing_checks[key], tolerance)
-
     @timed("publication_decision_s")
     def consider(candidate, data, analysis, material, state, verified, seconds, *,
                  edited, bridge_issue=None, variant_trial=None):
@@ -2153,7 +2184,14 @@ def run_search(
             obsolete.unlink(missing_ok=True)
 
     failed_finalists, failed_backing = set(), set()
-    proposals = chain(order, _finalist_alternates(shortlisted, failed_finalists))
+    if not publication_pending:
+        _save_checkpoint(checkpoint, saved)
+    shortlist_rows = [row for row in capacity_eligible(history)
+                      if "score" in row and not _unsupported_flow(row, env, control)]
+    order, alternates = ([], {}) if publication_pending else rank_finalists(
+        shortlist_rows, progress=True, bridge_control=control)
+    order.insert(0, control)
+    proposals = chain(order, (r for sha, r in alternates.items() if sha in failed_finalists))
     for proposal in (() if publication_pending else proposals):
         if proposal is control:
             if retained:
@@ -2175,35 +2213,37 @@ def run_search(
         row = proposal
         failed = True
         try:
-            state, verified, a, trace, row = publishable(row)
-            if proposal is not control:
-                failed_bridge_layer = []
-                issue = _bridge_start_regression(control, row)
-                if not issue and (issue := backing_issue(a, row, failed_bridge_layer=failed_bridge_layer)):
-                    failed_backing.add((row["deposition_sha256"], row["support_top_z_distance"]))
+            state = build_recipe(row["recipe"])
+            verified, a, trace, row, issue = publishable(row, state)
+            if issue:
+                proposal["fresh_bridge_rejection"] = issue
+                failed_backing.add((row["deposition_sha256"], row["support_top_z_distance"]))
+                if site := row.get("backing_failure_site"):
+                    proposal["backing_failure_site"] = site
+                if (saved.get("backing_repair_attempted") or saved["used"] >= native_budget
+                        or (printable is not None and row["score"] <= printable[0]["score"])):
+                    raise ValueError(issue)
+                retry = _bridge_repair(project, state, row, a, worker_context)
+                if not retry:
+                    raise ValueError(issue)
+                repair, action = retry
+                recipe = {**row["recipe"], "repair": repair}
+                repaired = build_recipe(recipe)
+                if repaired.sha256 == row["sha256"]:
+                    raise ValueError(issue)
+                saved["backing_repair_attempted"] = True
+                failed_finalists.add(proposal["sha256"])
+                print(f"  Trying {action} for the unbacked bridge at Z {site[0]:g} mm.", flush=True)
+                before_repair = row
+                proposal = dict(recipe=recipe, sha256=repaired.sha256, family="bridge backing repair",
+                                warning=row["warning"], slicer_version=row["slicer_version"],
+                                filament_g=row["filament_g"], backing_repair_parent_sha256=row["sha256"])
+                state = repaired
+                verified, a, trace, row, issue = publishable(proposal, state)
+                if not single and not construction_repair.unchanged_placements(before_repair, row, next(iter(repair["overlap"]))):
+                    raise ValueError("bridge repair changed or could not verify sibling deposition")
                 if issue:
-                    proposal["fresh_bridge_rejection"] = issue
-                    if (not failed_bridge_layer or "repair" in row["recipe"] or saved.get("backing_repair_attempted")
-                            or saved["used"] + 1 >= native_budget
-                            or (printable is not None and row["score"] <= printable[0]["score"])):
-                        raise ValueError(issue)
-                    oid = selected[0][0]
-                    if ("infill_wall_overlap" in state.object_overrides(oid)
-                            or not 0 <= _first(a.config, "infill_wall_overlap") < 30):
-                        raise ValueError(issue)
-                    z, height = failed_bridge_layer[0]
-                    recipe = {**row["recipe"], "repair": {"kind": "anchored bridge backing",
-                              "overlap": {oid: [max(0.0, z - 3 * height), z + 0.02, "30%"]}}}
-                    repaired = build_recipe(recipe)
-                    saved["backing_repair_attempted"] = True
-                    failed_finalists.add(proposal["sha256"])
-                    print(f"  Trying 30% infill-wall overlap around the unbacked bridge at Z {z:g} mm.", flush=True)
-                    proposal = dict(recipe=recipe, sha256=repaired.sha256, family="bridge backing repair",
-                                    warning=row["warning"], slicer_version=row["slicer_version"],
-                                    filament_g=row["filament_g"], backing_repair_parent_sha256=row["sha256"])
-                    state, verified, a, trace, row = publishable(proposal, repaired)
-                    if issue := _bridge_start_regression(control, row) or backing_issue(a, row):
-                        raise ValueError(issue)
+                    raise ValueError(issue)
             if (not _lost_component_evidence(control, row)
                     and (best_editable is None or row["score"] > best_editable[0]["score"])):
                 best_editable = (row, state, verified)
@@ -2301,8 +2341,6 @@ def run_search(
     print(f"Flow setting {configured_flow:g} vs nominal {env['nominal_flow']:g} mm3/s "
           f"({calibration_text}).{replay_text} "
           f"{winner['above_nominal_commanded_s']:.2f}s commanded over nominal. Physical flow unmeasured.")
-    rejected = ({v["sha256"] for _, v in shortlisted if v["status"] in ("geometry_rejected", "bridge_rejected")}
-                | rejected_geometry | {r["sha256"] for r in history if "early_geometry_rejection" in r})
     fresh_scored_ids = {f["sha256"] for f in fresh_scores}
     failed_native = {r["sha256"] for r in failures if "stage" not in r} - fresh_scored_ids
     publication_errors = {r["sha256"]: r["reason"] for r in failures}
@@ -2314,16 +2352,16 @@ def run_search(
                  else "not selected for fresh publication by speed–strength ranking"
              ))
         for r in sorted(
-            (r for r in history if "score" in r and r.get("geometry_feasible") and r["sha256"] not in rejected | failed_native
-             and r["sha256"] != state.sha256
-             and not r.get("fresh_bridge_rejection")),
+            (r for r in history if "score" in r and r.get("geometry_feasible")
+             and r["sha256"] not in rejected_geometry | failed_native and r["sha256"] != state.sha256
+             and not (r.get("search_bridge_rejection") or r.get("fresh_bridge_rejection"))),
             key=lambda r: r["replay_s"],
         )[:5]
     ]
     selected_geometry = winner.get("geometry_checks", {})
     accepted = {**saved["printable"]["record"], "package": package_name} if printable else None
     publication_status = (
-        ("experimental_with_deviations" if any(selected_geometry.get(f) for f in (
+        ("experimental_with_deviations" if winner.get("experimental_bridge_spans_mm") or any(selected_geometry.get(f) for f in (
             "opening_deviation_sections", "baseline_opening_deviations",
             "unresolved_island_sections", "unresolved_mesh_sections", "reason"
         )) else "accepted") if accepted else "no_verified_result"
@@ -2443,6 +2481,9 @@ def _publish_yolo(args, output, work, paired_work, checkpoint, project, result, 
         print(f"Search checkpoint retained at {checkpoint}.")
         return 2
     print(f"Publication status {report['publication_status']}.")
+    if spans := winner.get("experimental_bridge_spans_mm"):
+        print(f"Experimental bridge spans: {spans['both_ends']:.2f} mm backed at both ends, "
+              f"{spans['start_only']:.2f} mm backed only at the start.")
     for label, evidence in (("Original", report["control_geometry"]), ("Selected", winner.get("geometry_checks", {}))):
         if deviations := evidence.get("opening_deviations", []):
             print(f"{label} largest sampled opening deviation {deviations[0]['depth_mm']:.3f} mm "

@@ -531,6 +531,8 @@ def comparison(project, input_sha, plate, baseline, depth, *, quality_only=False
                 raise ValueError("missing closed mesh sections for one or more placements" if set(closed) != set(records)
                                  else "one or more placements lack a closed mesh section")
             result["piece_geometry"] = evidence
+        if measure_only:
+            gcode.placement_road_spans = {oid: piece[2].source_spans for oid, piece in pieces.items()}
         return result
 
     return compare, None if quality_only or defer_baseline else compare(project, baseline)

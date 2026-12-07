@@ -70,3 +70,13 @@ I tried the OrcaSlicer WaveOverhangs v0.4.0 fork on a hollow cube, a flange brac
 The fork removes normal fill across the whole overhang once it generates a wave, even where the wave stops short. It also clears the automatic tree-support locations for that layer. The next solid layer still prints across those gaps. I saw the same problem on the flange and the demonstrator. [Fill removal](https://github.com/dennisklappe/OrcaSlicer-WaveOverhangs/blob/f6a901d/src/libslic3r/PerimeterGenerator.cpp#L1399-L1457) · [Tree support](https://github.com/dennisklappe/OrcaSlicer-WaveOverhangs/blob/f6a901d/src/libslic3r/Support/TreeSupport.cpp#L1070-L1099)
 
 I forced supports under the gap, but the slicer still skipped the bridge layer that would have given the solid fill something to land on. That slice took 2m 38s longer than trees alone and saved just 0.13 g. Letting the waves finish brought the unsupported run down to 0.30 mm, at 31m 47s in replay versus 26m 10s with trees. I left the fork out of opt3mf. I haven't printed these slices.
+
+## YOLO bridge checks
+
+YOLO checks the fresh slice for longer unsupported solid runs and additional
+unsupported bridge starts. With a 0.4 mm nozzle, bridges backed at the start may
+span up to 20 mm, or the original span plus 0.5 mm if longer. Results using this
+allowance are marked `experimental_with_deviations`.
+
+When an eligible bridge fails, YOLO can try a localized overlap or bottom-shell
+repair and verify a fresh slice of the repaired project.

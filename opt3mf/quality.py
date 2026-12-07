@@ -187,8 +187,8 @@ def _road_samples(a, i):
     return length, n, ((x0 + dx * (s + 0.5) / n, y0 + dy * (s + 0.5) / n) for s in range(n))
 
 
-def solid_backing(a, *, limits=None, failed_bridge_layer=None):
-    """Measure unbacked runs, stopping once either publication limit is exceeded."""
+def solid_backing(a, *, limits=None, failed_bridge_layer=None, split_bridge_ends=False):
+    """Measure unbacked runs, stopping once a publication limit is exceeded."""
     solid = set(SOLID)
     part, supports, targets = defaultdict(list), defaultdict(list), defaultdict(list)
     gap = max(0.0, _first(a.config, "support_top_z_distance"))
@@ -218,7 +218,7 @@ def solid_backing(a, *, limits=None, failed_bridge_layer=None):
                     grid.add(i)
         return grid
 
-    longest = [0.0, 0.0]
+    longest = [0.0] * (3 if split_bridge_ends else 2)
     for z, layer in targets.items():
         lateral = _Grid(a, [], deposited=True)
         j = 0
@@ -242,10 +242,13 @@ def solid_backing(a, *, limits=None, failed_bridge_layer=None):
 
             last = run[-1]
             span = worst = 0
-            bridge = False
+            category = 0
             if bottom > 0.002:
-                bridge = (a.features[a.feat[i]] == "Bridge" and backed(i, a.x0[i], a.y0[i])
-                          and backed(last, a.x1[last], a.y1[last]))
+                if a.features[a.feat[i]] == "Bridge" and backed(i, a.x0[i], a.y0[i]):
+                    if backed(last, a.x1[last], a.y1[last]):
+                        category = 1
+                    elif split_bridge_ends:
+                        category = 2
                 ends = list(accumulate(math.hypot(a.x1[k] - a.x0[k], a.y1[k] - a.y0[k]) for k in run))
                 if ends[-1] <= 0:
                     continue
@@ -261,14 +264,14 @@ def solid_backing(a, *, limits=None, failed_bridge_layer=None):
                     y = a.y0[k] + t * (a.y1[k] - a.y0[k])
                     span = 0 if backed(k, x, y) else span + 1
                     worst = max(worst, span)
-                longest[bridge] = max(longest[bridge], worst * step)
-                if limits is not None and longest[bridge] > limits[bridge]:
-                    if (bridge and failed_bridge_layer is not None
+                longest[category] = max(longest[category], worst * step)
+                if limits is not None and longest[category] > limits[category]:
+                    if (category and failed_bridge_layer is not None
                             and 0 < (height := a.layers[a.layer[i]].get("h") or 0) < math.inf):
-                        failed_bridge_layer.append((z, height))
+                        failed_bridge_layer.append((z, height, i, last))
                     break
             # A road can back its neighbors only after its own backing is established.
-            if bridge or not worst:
+            if category == 1 or not worst:
                 for k in run:
                     lateral.add(k)
         if limits is not None and any(length > limit for length, limit in zip(longest, limits)):

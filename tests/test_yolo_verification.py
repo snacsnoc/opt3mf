@@ -74,12 +74,32 @@ class TestYoloVerification(unittest.TestCase):
             a.config = {"support_top_z_distance": ".10"}
             if not with_bridge:
                 a.volume[1] = 0
-            return quality.solid_backing(a)
+            return quality.solid_backing(a, split_bridge_ends=True)
 
         stock, capped = floor(True), floor(False)
-        self.assertEqual(stock, (0.0, 0.0))
+        self.assertEqual(stock, (0.0, 0.0, 0.0))
         self.assertGreater(capped[0], 19)
-        self.assertIn("unsupported solid run", yolo._solid_backing_regression(stock, capped, .5))
+        self.assertIn("unsupported solid run", yolo._solid_backing_regression(stock, capped, yolo._backing_limits(stock, .4, True)))
+
+    def test_bridge_allowance_requires_a_backed_start(self):
+        stock = (0., 0., 0.)
+        limits = yolo._backing_limits(stock, .4, True)
+        self.assertEqual(limits, (.5, 20., 20.))
+        for start, end, category in ((1, 1, 1), (1, 0, 2), (0, 1, 0)):
+            a = roads([(0, 0, 1, 0), (14, 0, 15, 0), (0, 0, 15, 0)])
+            a.features, a.feat = ["Inner wall", "Bridge"], [0, 0, 1]
+            a.z0 = a.z1 = [.2, .2, .4]
+            a.volume[0] *= start
+            a.volume[1] *= end
+            a.config = {}
+            spans = quality.solid_backing(a, split_bridge_ends=True, limits=limits)
+            self.assertGreater(spans[category], 10)
+            self.assertEqual(yolo._solid_backing_regression(stock, spans, limits) is None, bool(start))
+            if category == 2:
+                a.layers[0]["h"] = .2
+                site = []
+                quality.solid_backing(a, limits=(.5, 20., 10.), split_bridge_ends=True, failed_bridge_layer=site)
+                self.assertEqual(site, [(.4, .2, 2, 2)])
 
     def test_overlapping_3mf_components_keep_real_openings(self):
         if find_spec("pyclipper") is None:
