@@ -20,7 +20,7 @@ import zlib
 from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import ExitStack
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from functools import cache, partial
 from itertools import chain, product
 from pathlib import Path
@@ -1178,14 +1178,14 @@ def run_search(
         except (*ERRORS, KeyError) as exc:
             path_skip = str(exc)
             print(f"  Skipping experimental toolpaths: {path_skip}.", flush=True)
-    custom_reserve = min(4, budget // 5) if experimental_paths and path_skip is None and baseline.config.get("print_sequence") == "by layer" else 0
-    native_budget = budget - custom_reserve
-    can_try_paths = custom_reserve > 0
-
     eligible = project.editable_objects(plate)
     global_ok = (len(info["filaments"]) == 1 and len([p for p in info["plates"] if p["objects"]]) == 1
                  and eligible == set(next(p["objects"] for p in info["plates"] if p["plate"] == plate)))
     locked = sliced_package._plate(project._root(), "plater_id", plate).find("metadata[@key='locked'][@value='true']") is not None
+    if experimental_paths and path_skip is None and not eligible:
+        path_skip = "no editable placements on the selected plate"
+    custom_reserve = min(4, budget // 5) if experimental_paths and path_skip is None else 0
+    native_budget = budget - custom_reserve
     defect_caps, native_search, speed_probe = calibration.defect_caps(entries), None, None
     _, _, protected = regions.existing_regions(project) if not locked else (None, None, set())
     if global_ok and not locked:
@@ -1948,7 +1948,7 @@ def run_search(
     fresh_scores = saved.setdefault("fresh_scores", [])
     rejected_geometry = set(saved.get("rejected_geometry", []))
 
-    if can_try_paths and not publication_pending:
+    if custom_reserve and not publication_pending:
         cooling_taus, cooling_runs = thermal.matched_cooling(entries)
 
     @timed("fresh_assessment_s")
@@ -2006,12 +2006,16 @@ def run_search(
             piece = (_by_object(parent) or {}).get(oid, {})
             load_cases = cases if single else piece.get("load_cases")
             transform_offset = pose_offsets[pose] if single else (*offset, 0)
+            reason = "no attributable load cases" if not load_cases else "no writable sparse infill"
             if load_cases and any(g[0].feature == "Sparse infill" for g in local_groups):
                 try:
                     local_field = reinforcement.targets(selected_mesh if single else mesh, load_cases)
                     return local_field, local_field.pop("voxels"), rotation, transform_offset
-                except (*ERRORS, ImportError):
-                    pass
+                except (*ERRORS, ImportError) as exc:
+                    reason = str(exc) or type(exc).__name__
+            custom_trials.append(dict(strategy="stress-based toolpaths", object_id=oid, status="skipped",
+                                      parent_sha256=state.sha256, reason=reason))
+            print(f"  Skipping stress-based toolpaths on object {oid}: {reason}.", flush=True)
             return None, [], rotation, transform_offset
 
         try:
@@ -2076,8 +2080,11 @@ def run_search(
                     status="replayed", time_s=a.total_s, grams=measured.grams, score=child["score"], gcode_sha256=final_sha,
                     sections=child["sections"], weakest_capacity_ratio=child["weakest_capacity_ratio"],
                     deposition_sha256=metrics["deposition_sha256"], quality=metrics["quality"],
-                    support_mm3=a.extrusion_volume("Support"), peak_commanded_mm3_s=metrics["peak_commanded_flow"],
+                    support_mm3=metrics["support_mm3"], peak_commanded_mm3_s=metrics["peak_commanded_flow"],
                     above_nominal_s=metrics["above_nominal_commanded_s"], matched_mass=variant.equal_mass)
+                if not _productive_trial(child, parent):
+                    trial["publication_screen"] = "no joint gain beyond timing resolution against the native parent"
+                    continue
                 incumbent = printable[0] if printable else None
                 if incumbent is not None and child["score"] < incumbent["score"]:
                     trial["publication_screen"] = "below independently verified joint score"
@@ -2292,7 +2299,8 @@ def run_search(
             print(f"  Publication failed for {proposal['family']}: {exc}", flush=True)
         if failed:
             failed_finalists.add(proposal["sha256"])
-    if can_try_paths and printable and not publication_pending and saved.get("custom_used", 0) < custom_reserve:
+
+    if custom_reserve and printable and not publication_pending and saved.get("custom_used", 0) < custom_reserve:
         parent, state, verified = printable
         if not parent.get("toolpath_strategy"):
             try:
@@ -2411,7 +2419,7 @@ def run_search(
     )
     if not publication_pending:
         report["toolpath_variants"] = custom_trials
-        if can_try_paths:
+        if custom_reserve:
             report.update(matched_cooling_runs=cooling_runs, cooling_time_constants_s=cooling_taus)
     report["native_slicing"] = {"stock": result.native_diagnostics, "winner": verified.native_diagnostics}
     if accepted and (breakdown := export.replay_breakdown(
@@ -2471,9 +2479,12 @@ def _publish_yolo(args, output, work, paired_work, checkpoint, project, result, 
         checkpoint.unlink()
         cached_package.unlink(missing_ok=True)
     print(f"Saved {output} and {sidecar}.")
-    if trials := [t for t in report.get("toolpath_variants", ()) if t["status"] != "skipped"]:
-        print(f"Custom paths: {sum(t.get('package_verified', False) for t in trials)} verified of {len(trials)} trials; "
-              f"selected {winner.get('toolpath_strategy', 'native construction and motion')}.")
+    if accepted and report["custom_evaluation_budget"] and "toolpath_variants" in report:
+        trials = report["toolpath_variants"]
+        motion = "inner-wall speed edit" if winner.get("motion", {}).get("selected_pct") else "native toolpath"
+        print(f"Custom paths: {sum('parameters' in t for t in trials)} generated, "
+              f"{sum(t.get('package_verified', False) for t in trials)} package-verified; "
+              f"selected {winner.get('toolpath_strategy', motion)}.")
     if not accepted:
         print("No verified print-ready plate. The saved project is for editing.")
         if alternatives := report["fastest_viable_alternatives"]:

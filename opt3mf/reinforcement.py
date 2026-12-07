@@ -46,9 +46,15 @@ def targets(mesh, cases):
     grid = fea.voxelize(mesh, min(min(spans) / 2, max(spans) / 10), max_voxels=384)
     if grid.unavailable_reason:
         raise ValueError(grid.unavailable_reason)
-    field, solved = {}, []
+    field, solved, unavailable = {}, [], set()
     for case in cases:
-        values = fea.solve(grid, {"E": 1.0, "rho": 1.0, "nu": 0.3}, section_case=case).get("field", [])
+        result = fea.solve(grid, {"E": 1.0, "rho": 1.0, "nu": 0.3}, section_case=case)
+        if reason := result.get("unavailable_reason"):
+            if result.get("n_islands"):
+                raise ValueError(reason)
+            unavailable.add(reason)
+            continue
+        values = result.get("field", [])
         scale = max((vm for _, vm, _ in values), default=0)
         if scale <= 0:
             continue
@@ -58,7 +64,7 @@ def targets(mesh, cases):
             if p not in field or vm / scale > field[p][0]:
                 field[p] = (vm / scale, sig)
     if len(field) < 2:
-        raise ValueError("no resolved stress contrast between connected fixture bands")
+        raise ValueError("; ".join(sorted(unavailable)) or "no resolved stress contrast between connected fixture bands")
     hot, half = max(field, key=lambda p: field[p][0]), grid.voxel_mm * 1.05
     cold = min((p for p in field if max(abs(x - y) for x, y in zip(p, hot)) > 2 * half),
                key=lambda p: field[p][0], default=None)
@@ -67,7 +73,7 @@ def targets(mesh, cases):
     return dict(
         hot=hot, cold=cold, half_mm=half, direction=principal(field[hot][1]),
         original_vertex=mesh[0][0], normalized_stress=[field[hot][0], field[cold][0]],
-        voxel_mm=grid.voxel_mm, resolved_cases=solved,
+        voxel_mm=grid.voxel_mm, resolved_cases=solved, unavailable_cases=sorted(unavailable),
         voxels=[(p, stress, principal(tensor)) for p, (stress, tensor) in field.items()],
     )
 

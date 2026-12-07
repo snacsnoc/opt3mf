@@ -8,24 +8,24 @@ from .gcode import _tool_setting
 from .quality import _point_segment
 
 
-REGIONAL_STRATEGIES = ("principal-direction infill", "stress-graded infill", "stress-directed roads",
-                       "projected top surface")
+PROJECTED_SURFACE = "projected top surface"
+REGIONAL_STRATEGIES = ("principal-direction infill", "stress-graded infill", "stress-directed roads", PROJECTED_SURFACE)
 
 
 def experimental_proposals(groups, space, field, stress_voxels, transform):
     base = space.source
+    principal, graded, directed, projected = REGIONAL_STRATEGIES
 
     @cache
     def sampler():
-        if field and stress_voxels:
+        if stress_voxels:
             return _stress_lookup(stress_voxels, transform)
 
-    return list(zip(REGIONAL_STRATEGIES, (
-        lambda: principal_chords(groups, field, sampler(), transform, base.config),
-        lambda: graded_infill(groups, field, sampler(), base.config),
-        lambda: stress_paths(groups, field, transform, base.config),
-        lambda: projected_surface(groups, space),
-    ), strict=True))
+    if field:
+        yield principal, lambda: principal_chords(groups, field, sampler(), transform, base.config)
+        yield graded, lambda: graded_infill(groups, field, sampler(), base.config)
+        yield directed, lambda: stress_paths(groups, field, transform, base.config)
+    yield projected, lambda: projected_surface(groups, space)
 
 
 def placement_proposals(state, plate, base, paths, groups, env, stress, *, hole_infill=False):
@@ -353,7 +353,7 @@ def projected_surface(groups, space):
                 strokes.append(Stroke(g[-1].end[:3], 0, 8, g[-1].height))
             ratio = sum(m.end[3] - m.start[3] for m in g) / sum(s.filament for s in strokes)
             matched = tuple(Stroke(s.xyz, s.filament * ratio, s.speed, s.height) for s in strokes)
-            return Variant("projected top surface", (Region(g, matched),),
+            return Variant(PROJECTED_SURFACE, (Region(g, matched),),
                            dict(relief_mm=relief, projection="upper mesh intersection", head="stock conservative lower plane"))
     raise ValueError("no accessible shallow top raster with measurable mesh relief")
 
