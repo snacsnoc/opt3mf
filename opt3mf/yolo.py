@@ -32,7 +32,7 @@ from . import (
     path_strategies, project_input, project_rotation, quality, regions, reinforcement,
     sliced_package, slicer, thermal,
 )
-from .gcode import MachineLimitError, WallTrace, _first, _tool_setting, analyze, deposition_digest, envelope
+from .gcode import EXTRUDE, RETRACT, TRAVEL, UNRETRACT, WIPE, MachineLimitError, WallTrace, _first, _tool_setting, analyze, deposition_digest, envelope
 from .geometry_checks import GeometryFailure, HoleIntrusion, check_geometry, mesh_identity, plate_offset, verification_signature
 from .project import OBJECT_KEYS, Change, Project, find_bambu_profiles, flatten_preset
 from .runtime import cpu_pool
@@ -178,10 +178,13 @@ def seeds(control, env, rotations, can_change_global, *, protected_regions=False
     yield from (("regional layers", {"region": mode}) for mode in ("adaptive", "reinforce"))
     # Try patterns and angles at stock density to isolate their effect.
     yield from (setting("infill", infill_direction=d, sparse_infill_pattern=p) for d, p in ((0, "rectilinear"), (90, "cubic"), (45, "gyroid")))
+    if control.get("motion", {}).get("Sparse infill", {}).get("extrusion_s", 0) > 0:
+        yield setting("adaptive cubic", sparse_infill_pattern="adaptivecubic")
     yield from (setting("infill density", sparse_infill_density=f"{d}%") for d in (10, 25, 35))
     yield from (setting("layer height", layer_height=round(h, 3)) for h in (nozzle * 0.7, nozzle * 0.4, nozzle * 0.6)
                 if env["min_layer"] <= h <= env["max_layer"] + 1e-9)
     yield from (setting("skin", top_shell_layers=n, bottom_shell_layers=n, top_shell_thickness="0", bottom_shell_thickness="0") for n in (1, 2, 4))
+    yield setting("supports", enable_support="1")
     yield from (setting("supports", enable_support=e, support_type=k, support_on_build_plate_only="1")
                 for e, k in ((0, "normal(auto)"), (1, "tree(auto)")))
     yield setting("adhesion", brim_type="no_brim", brim_width="0")
@@ -213,8 +216,15 @@ def seeds(control, env, rotations, can_change_global, *, protected_regions=False
     if not can_change_global:
         return
     if not protected_regions:
-        for seconds in cooling_targets(cfg):
+        for seconds in sorted(cooling_targets(cfg), key=int):
             yield setting("layer cooling", slow_down_layer_time=seconds)
+        if not env.get("multi_filament"):
+            # Skipping a retract can also skip its Z-hop
+            if (_first(cfg, "z_hop", math.inf) == 0 and _first(cfg, "filament_z_hop", 0) == 0
+                    and 0 <= _first(cfg, "retraction_minimum_travel", math.inf) < 3):
+                yield setting("short-travel retraction", retraction_minimum_travel=3)
+            if _first(cfg, "wipe") == 1 and _first(cfg, "wipe_distance") > 1:
+                yield setting("shorter wipe", wipe_distance=1)
     if env["acceleration"] > 0:
         yield setting("acceleration", inner_wall_acceleration=env["acceleration"],
                       **{f"machine_max_acceleration_{a}": env["acceleration"] for a in ("x", "y")
@@ -342,7 +352,7 @@ def _proposal_prior(recipe, reference, config):
     analysis = {"config": effective, "feature_s": reference.get("feature_s", {}),
                 "bottlenecks": reference.get("feature_motion", {}),
                 "volumes": reference.get("volume_by_feature", {}),
-                "support_mm3": reference.get("volume_by_feature", {}).get("Support"),
+                "support_mm3": reference.get("support_mm3", reference.get("volume_by_feature", {}).get("Support")),
                 "flow": {"cap": reference.get("configured_flow", _first(effective, "filament_max_volumetric_speed"))}}
     seconds = reference.get("replay_s", 0)
     if seconds <= 0:
@@ -569,7 +579,8 @@ def observations(result, a, cases, rotation, single, env, offset, section_cache=
     return dict(
         peak_commanded_flow_by_tool=tool_peaks, peak_replay_flow_by_tool=replay_peaks,
         uncertain_motion_flow_by_tool=uncertain_motion,
-        quality=measured_quality, support_top_z_distance=_first(a.config, "support_top_z_distance"),
+        quality=measured_quality, support_mm3=a.extrusion_volume("Support"),
+        support_top_z_distance=_first(a.config, "support_top_z_distance"),
         replay_s=a.total_s, grams=result.grams, near_cap_s=a.near_cap_s, above_nominal_commanded_s=above,
         peak_commanded_flow=peak, configured_flow=flow, above_nominal_flow_setting=flow > env["nominal_flow"],
         inner_widths_mm3=dict(widths.most_common(6)), effective_widths_mm3=dict(effective_widths.most_common(6)),
@@ -1110,7 +1121,13 @@ def run_search(
     def assess(result, recipe, state, analysis, *, fingerprint=None):
         if issues := slicer.slice_issues(result, control_warning):
             raise ValueError("; ".join(issues))
-        return _measure_deposition(result, recipe, state, analysis, fingerprint, worker_context, local_cache)
+        measured = _measure_deposition(result, recipe, state, analysis, fingerprint, worker_context, local_cache)
+        moves = analysis.moves_time
+        measured["motion_s"] = {
+            "extrusion": moves.get(EXTRUDE, 0), "travel": moves.get(TRAVEL, 0), "wipe": moves.get(WIPE, 0),
+            "retract": moves.get(RETRACT, 0), "prime": moves.get(UNRETRACT, 0),
+        }
+        return measured
 
     print("  Measuring control toolpath quality and objective metrics...", flush=True)
     control_measurements = assess(result, {}, project, baseline)
@@ -1160,6 +1177,7 @@ def run_search(
                 speed_probe = None
     probe_family = "bridge speed"
     families = defaultdict(list)
+    local_targets = set()
     if eligible and not locked:
         for family, recipe in seeds({"config": baseline.config, "motion": baseline.feature_motion, "resolution_s": result.tolerance_s,
                                      "solid_infill_mm3": baseline.extrusion_volume("Internal solid infill")},
@@ -1173,11 +1191,12 @@ def run_search(
             for _, family, recipe in probes:
                 if family != "bridge speed" or probe_family != "bridge speed":
                     families[family].append(recipe)
-        targets = construction_repair.editable_placements(project, plate, protected=protected)
+        local_targets = construction_repair.editable_placements(project, plate, protected=protected)
         times = {oid: piece.get("deposition_s_by_feature", {}) for oid, piece in (_by_object(control) or {}).items()}
         if single:
             times = {selected[0][0]: {role: stats["extrusion_s"] for role, stats in baseline.feature_motion.items()}}
-        for oid, knob, value, _ in scoped_wall_speeds(project, targets, times, env["speed"], defect_caps, result.tolerance_s):
+        for oid, knob, value, _ in scoped_wall_speeds(
+                project, local_targets, times, env["speed"], defect_caps, result.tolerance_s, allow_overrides=True):
             families["placement wall speed"].append({"object_settings": {oid: {knob["key"]: value}}})
     if not locked:
         from .construction_search import direction_options
@@ -1361,6 +1380,17 @@ def run_search(
 
     productive_parents, parent_motion = set(), {}
 
+    support_tuning = {"support_base_pattern_spacing", "support_interface_spacing",
+                      "support_interface_top_layers", "support_speed", "support_interface_speed"}
+
+    def support_base(recipe):
+        settings = {k: v for k, v in recipe["settings"].items() if k not in support_tuning
+                    and (k not in uniform_settings
+                         or Project._setting_text(baseline.config.get(k)) != v)}
+        return key({**recipe, "settings": settings})
+
+    support_seen = {key({"settings": {}}): control["support_mm3"]}
+
     def record_search_feedback(row):
         if not (sha := row.get("gcode_sha256")):
             return
@@ -1382,6 +1412,12 @@ def run_search(
         if feasible:
             measured_deposition.add(deposition)
             measured_rows[row["sha256"]] = row
+            recipe = row["recipe"]
+            settings = recipe.get("settings", {})
+            if settings.get("enable_support") == "1" and (support := row.get("support_mm3")) is not None:
+                base = support_base(recipe)
+                support_seen[base] = support_seen.get(base) or support
+
 
     def frontier_recipes():
         if single and not protected:
@@ -1407,7 +1443,8 @@ def run_search(
                             if len(settings) != 1:
                                 continue
                             name, value = next(iter(settings.items()))
-                            if (name not in FEATURE_MOTION_KEYS or name in pinned
+                            if (name not in FEATURE_MOTION_KEYS
+                                    or (name in pinned and "object_settings" not in variant)
                                     or float(value) >= defect_caps.get(name, math.inf)):
                                 continue
                             if name in local:
@@ -1453,8 +1490,7 @@ def run_search(
                     alloc, spent, density, _first(baseline.config, "nozzle_diameter"), parents, digits=density_digits)) is not None:
                 if (replacement := {"allocation": adjusted}) not in families["mass-matched refinement"]:
                     families["mass-matched refinement"].append(replacement)
-        if (_unsupported_flow(row, env, control) or _lost_component_evidence(control, row)
-                or _bridge_start_regression(control, row)):
+        if native_publication_issue(row):
             return
         parents.append(row)
         parents.sort(key=lambda r: -r["score"])
@@ -1491,11 +1527,7 @@ def run_search(
     pose_clusters = Counter((r["recipe"].get("pose"), r["failure_feature"]) for r in history if "failure_feature" in r)
     redirects = saved.setdefault("geometry_redirects", [])
     def viable_parent(row):
-        if (
-            _unsupported_flow(row, env, control) or _lost_component_evidence(control, row)
-        ):
-            return False
-        return _bridge_start_regression(control, row) in (None, "unmeasured bridge starts")
+        return native_publication_issue(row) in (None, "unmeasured bridge starts")
 
     def capacity_eligible(rows):
         return _capacity_eligible(control, rows)
@@ -1504,11 +1536,9 @@ def run_search(
         return capacity_eligible(history)
 
     viable = control.get("geometry_feasible") or any(viable_parent(row) for row in parents)
-    local_targets = (construction_repair.editable_placements(project, plate, protected=protected)
-                     if piece_compare and not locked and _by_object(control) else set())
 
     def targeted_trials(tried):
-        if not local_targets:
+        if not local_targets or not piece_compare or not _by_object(control):
             return
         measured = [r for r in eligible_trials() if r.get("geometry_feasible") and _by_object(r)]
         if local := construction_repair.local_trial(project, control, measured, local_targets, tried, key):
@@ -1565,6 +1595,10 @@ def run_search(
         def excluded(recipe):
             if key(recipe) in tried:
                 return True
+            settings = recipe.get("settings", {})
+            if settings.get("enable_support") == "1" and support_tuning.intersection(settings):
+                if support_seen.get(support_base(recipe)) == 0:
+                    return True
             parent_sha = refinement_parents.get(("frontier refinement", key(recipe)))
             reference = measured_rows.get(parent_sha) if parent_sha else control
             return (not protected and recipe.keys() == {"settings"}
@@ -2442,4 +2476,9 @@ def _publish_yolo(args, output, work, paired_work, checkpoint, project, result, 
         print(f"{label:<10} {duration(seconds):>14}  {grams:8.2f} g  {proxy:>14}")
     print(f"Compared to original: {savings(control['replay_s'], control['grams'], accepted['time_s'], accepted['grams'])}.")
     export.print_replay_breakdown(report.get("replay_breakdown"))
+    if control.get("motion_s") and winner.get("motion_s"):
+        changes = [f"{name} {delta:+.1f} s" for name, stock in control["motion_s"].items()
+                   if abs(delta := winner["motion_s"][name] - stock) >= 1]
+        if changes:
+            print("By move: " + ", ".join(changes))
     return 0

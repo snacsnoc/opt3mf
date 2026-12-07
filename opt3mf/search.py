@@ -7,7 +7,7 @@ from math import ceil, floor, inf, isfinite, pi
 from typing import NamedTuple
 
 from .gcode import _first
-from .project import OBJECT_KEYS
+from .project import OBJECT_KEYS, Project
 
 A1_MINI_CATALOG = [
     {"key": "bridge_speed", "feature": "Bridge", "scope": "object", "values": ["30", "40", "50", "75", "100"]},
@@ -81,7 +81,7 @@ def _num(value: str) -> float:
 
 def _num_pair(config: dict, key: str, value: str) -> tuple[float, float] | None:
     try:
-        return _num(config[key]), _num(value)
+        return _num(Project._setting_text(config[key])), _num(Project._setting_text(value))
     except (KeyError, ValueError, TypeError, AttributeError):
         return None
 
@@ -403,19 +403,20 @@ def cooling_targets(config):
         yield from (str(seconds) for seconds in (3, 2) if seconds < _first(config, "slow_down_layer_time"))
 
 
-def scoped_wall_speeds(project, eligible, times, max_speed, defect_caps, tolerance_s):
+def scoped_wall_speeds(project, eligible, times, max_speed, defect_caps, tolerance_s, *, allow_overrides=False):
     for oid in sorted(eligible & times.keys()):
         config = project.settings_snapshot(oid)
+        pinned = {} if allow_overrides else project.object_overrides(oid)
         diagnostics = {"config": config, "feature_s": times[oid]}
         for knob in A1_MINI_CATALOG:
             key = knob["key"]
             if (key not in WALL_SPEEDS or not project.has_key(key)
-                    or key in project.object_overrides(oid) or _first(diagnostics["config"], key) <= 0):
+                    or key in pinned or _first(config, key) <= 0):
                 continue
             bounded = {**knob, "speed_ceiling": _flow_speed_ceiling(config, key, max_speed)}
             for value in knob["values"]:
                 if (float(value) <= max_speed and float(value) < defect_caps.get(key, inf)
-                        and recoverable_seconds(knob, value, diagnostics) > tolerance_s):
+                        and recoverable_seconds(bounded, value, diagnostics) > tolerance_s):
                     yield oid, bounded, value, diagnostics
 
 

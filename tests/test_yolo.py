@@ -3,11 +3,24 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from opt3mf import gcode, yolo
+from opt3mf import gcode, search, yolo
 from opt3mf.geometry_checks import bed_limits
 
 
 class YoloTests(unittest.TestCase):
+    def test_scoped_wall_speed_reads_native_values_and_yolo_can_vary_overrides(self):
+        for value in ("100", ["100"], 100):
+            with self.subTest(value=value):
+                project = SimpleNamespace(
+                    has_key=lambda name: name == "outer_wall_speed",
+                    settings_snapshot=lambda oid: {"outer_wall_speed": value},
+                    object_overrides=lambda oid: {"outer_wall_speed": "100"},
+                )
+                args = (project, {"2"}, {"2": {"Outer wall": 100}}, 250, {}, 1)
+                self.assertEqual(list(search.scoped_wall_speeds(*args)), [])
+                self.assertIn("200", [speed for _, _, speed, _ in search.scoped_wall_speeds(
+                    *args, allow_overrides=True)])
+
     def test_pending_counts_as_coverage_without_measured_gain(self):
         walls = [{"settings": {"wall_loops": str(n)}} for n in (2, 3)]
         surfaces = [{"settings": {"top_surface_speed": str(v)}} for v in (250, 200)]
