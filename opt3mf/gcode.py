@@ -1284,6 +1284,10 @@ def analyze(
         if seg >= 0 and mtype == EXTRUDE:
             upper_feedrate = max_possible_feedrate * speed_factor
             b.flow_bound = de * fil_area * flow_factor * inv * max(upper_feedrate, max_possible_min_extruding)
+            # Allow for XY endpoint serialization rounding at 0.001 mm.
+            if cmd in ("G0", "G1") and not rel_xyz:
+                max_dist = math.sqrt((abs(ex - sx) + 0.001) ** 2 + (abs(ey - sy) + 0.001) ** 2 + dz * dz)
+                b.flow_bound *= dist / max_dist
             if (upper_feedrate > feedrate or max_possible_min_extruding > min_extruding
                     or not ambiguous.isdisjoint(motion_limits)):
                 identity = feat, b.tool
