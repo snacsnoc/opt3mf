@@ -615,6 +615,17 @@ def set_yield(row, entries, hashes, plate, gcode_sha=None, *, native=False):
     }
 
 
+def _shortlist_family(recipe):
+    # Group near-variants while preserving pose, regions and scoped construction edits
+    axes = ("layer_height", "sparse_infill_density", "sparse_infill_pattern", "wall_loops")
+    settings = {k: v for k, v in recipe.get("settings", {}).items() if k in axes}
+    scoped = {}
+    for oid, overrides in recipe.get("object_settings", {}).items():
+        if local := {k: v for k, v in overrides.items() if k in axes and settings.get(k) != v}:
+            scoped[oid] = local
+    return key({**recipe, "settings": settings, "object_settings": scoped})
+
+
 def rank_finalists(rows, limit=4, *, progress=False, bridge_control=None):
     """Shortlist distinct deposited constructions from measured search results."""
     order = sorted((r for r in rows if "score" in r), key=lambda r: (-r["score"], r["grams"], r["sha256"]))
@@ -627,7 +638,7 @@ def rank_finalists(rows, limit=4, *, progress=False, bridge_control=None):
             row["search_bridge_rejection"] = issue
             continue
         if not issue:
-            identity = (row["geometry_checks"]["signature"], row["support_top_z_distance"])
+            identity = (_shortlist_family(row["recipe"]), row["support_top_z_distance"])
             representative = representatives.setdefault(identity, row["sha256"])
             if representative != row["sha256"]:
                 alternates.setdefault(representative, row)
@@ -2200,6 +2211,7 @@ def run_search(
     order, alternates = ([], {}) if publication_pending else rank_finalists(
         shortlist_rows, progress=True, bridge_control=control)
     order.insert(0, control)
+
     proposals = chain(order, (r for sha, r in alternates.items() if sha in failed_finalists))
     for proposal in (() if publication_pending else proposals):
         if proposal is control:
@@ -2216,7 +2228,12 @@ def run_search(
             fallback = _stock_motion_fallback(
                 (r for r in shortlist_rows if (r["deposition_sha256"], r["support_top_z_distance"]) not in failed_backing),
                 control, printable[0], tried)
-            if fallback is not None and fallback is not proposal:
+            # An untried distinct finalist keeps its slice unless its family already failed or the fallback outscores it.
+            failed_families = {_shortlist_family(r["recipe"]) for r in shortlist_rows
+                               if r["sha256"] in failed_finalists}
+            if (fallback is not None and fallback is not proposal
+                    and (_shortlist_family(proposal["recipe"]) in failed_families
+                         or fallback["score"] > proposal["score"])):
                 print(f"  Trying {fallback['family']} on the stock construction after finalist rejection.", flush=True)
                 proposal = fallback
         row = proposal
@@ -2229,7 +2246,11 @@ def run_search(
                 failed_backing.add((row["deposition_sha256"], row["support_top_z_distance"]))
                 if site := row.get("backing_failure_site"):
                     proposal["backing_failure_site"] = site
-                if (saved.get("backing_repair_attempted") or saved["used"] >= native_budget
+                # Leave enough slices for unvisited finalists before retrying a failed one
+                index = next((i for i, r in enumerate(order) if r["sha256"] == proposal["sha256"]), len(order) - 1)
+                remaining = sum(1 for r in order[index + 1:]
+                                if (r["deposition_sha256"], r["support_top_z_distance"]) not in failed_backing)
+                if (saved.get("backing_repair_attempted") or saved["used"] + 1 + remaining > native_budget
                         or (printable is not None and row["score"] <= printable[0]["score"])):
                     raise ValueError(issue)
                 retry = _bridge_repair(project, state, row, a, worker_context)
