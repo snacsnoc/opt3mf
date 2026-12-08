@@ -226,6 +226,8 @@ def seeds(control, env, rotations, can_change_global, *, protected_regions=False
                 yield setting("shorter wipe", wipe_distance=1)
     if env["acceleration"] > 0:
         yield setting("acceleration", inner_wall_acceleration=env["acceleration"],
+                      sparse_infill_acceleration=env["acceleration"],
+                      internal_solid_infill_acceleration=env["acceleration"],
                       **{f"machine_max_acceleration_{a}": env["acceleration"] for a in ("x", "y")
                          if 0 < _first(cfg, f"machine_max_acceleration_{a}") < env["acceleration"]})
     if env["experimental_flow"] > env["nominal_flow"] > 0:
