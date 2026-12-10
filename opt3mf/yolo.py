@@ -40,7 +40,7 @@ from .runtime import (
     sha256_bytes as digest, timed, verify_package, write_json_cache,
 )
 from .search import A1_MINI_CATALOG, GOAL_PRESETS, WALL_SPEEDS as _LOCAL_WALL_SPEEDS, check_scope, cooling_targets, scoped_wall_speeds
-from .section_scoring import IDENTITY, PART, check_load_paths, prepare_load_cases, rank, section_proxies
+from .section_scoring import IDENTITY, PART, check_load_paths, prepare_load_cases, rank
 
 ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError,
           ET.ParseError, zipfile.BadZipFile, EOFError, zlib.error)
@@ -148,7 +148,7 @@ def _opening_recovery_trial(yaw, history, tried, config, env, tolerance):
     return None
 
 
-def seeds(control, env, rotations, can_change_global, *, protected_regions=False):
+def seeds(control, env, rotations, can_change_global):
     cfg = control["config"]
     nozzle = _first(cfg, "nozzle_diameter")
 
@@ -212,16 +212,15 @@ def seeds(control, env, rotations, can_change_global, *, protected_regions=False
             yield setting(knob.get("feature", k), **opts)
     if not can_change_global:
         return
-    if not protected_regions:
-        for seconds in sorted(cooling_targets(cfg), key=int):
-            yield setting("layer cooling", slow_down_layer_time=seconds)
-        if not env.get("multi_filament"):
-            # Skipping a retract can also skip its Z-hop
-            if (_first(cfg, "z_hop", math.inf) == 0 and _first(cfg, "filament_z_hop", 0) == 0
-                    and 0 <= _first(cfg, "retraction_minimum_travel", math.inf) < 3):
-                yield setting("short-travel retraction", retraction_minimum_travel=3)
-            if _first(cfg, "wipe") == 1 and _first(cfg, "wipe_distance") > 1:
-                yield setting("shorter wipe", wipe_distance=1)
+    for seconds in sorted(cooling_targets(cfg), key=int):
+        yield setting("layer cooling", slow_down_layer_time=seconds)
+    if not env.get("multi_filament"):
+        # Skipping a retract can also skip its Z-hop
+        if (_first(cfg, "z_hop", math.inf) == 0 and _first(cfg, "filament_z_hop", 0) == 0
+                and 0 <= _first(cfg, "retraction_minimum_travel", math.inf) < 3):
+            yield setting("short-travel retraction", retraction_minimum_travel=3)
+        if _first(cfg, "wipe") == 1 and _first(cfg, "wipe_distance") > 1:
+            yield setting("shorter wipe", wipe_distance=1)
     if env["acceleration"] > 0:
         yield setting("acceleration", inner_wall_acceleration=env["acceleration"],
                       sparse_infill_acceleration=env["acceleration"],
@@ -254,7 +253,7 @@ def combine(a, b, *, replace=False):
     return out if out != a else None
 
 
-def measured_gain_pair(parents, control, tried):
+def measured_gain_pair(parents, control, tried, *, incumbent=None):
     """Combine measured gains whose parent settings are present in the recipe."""
 
     def edits(recipe):
@@ -269,6 +268,7 @@ def measured_gain_pair(parents, control, tried):
     references = [(control, {}), *((row, edits(row["recipe"])) for row in rows)]
     by_sha = {row["sha256"]: (row, settings) for row, settings in references}
     gains = []
+    construction = _construction_key(incumbent["recipe"]) if incumbent is not None else None
     for row, settings in references[1:]:
         parent_sha = row.get("construction_search", {}).get("parent_sha256") or row.get("search_parent_sha256")
         # Prefer the recorded parent, otherwise compare the closest measured subset.
@@ -280,30 +280,45 @@ def measured_gain_pair(parents, control, tried):
                 key=lambda ref: len(ref[1]), default=(None, {}))
         if (parent is None or parent.get("geometry_feasible") is False
                 or parent.get("machine_feasible") is False
-                or not parent_settings.items() < settings.items()):
+                or not parent_settings.keys() <= settings.keys()):
             continue
-        added = settings.keys() - parent_settings.keys()
-        if _productive_trial(row, parent):
+        changed = {k: v for k, v in settings.items()
+                   if k not in parent_settings or parent_settings[k] != v}
+        if changed and _productive_trial(row, parent):
             gain = (row["score"] - parent["score"]) / abs(parent["score"] or 1)
             recipe = {}
-            for oid, name in sorted(added, key=lambda k: (k[0] is not None, k[0] or "", k[1])):
+            for (oid, name), value in changed.items():
                 target = (recipe.setdefault("settings", {}) if oid is None
                           else recipe.setdefault("object_settings", {}).setdefault(oid, {}))
-                target[name] = settings[oid, name]
-            gains.append((gain, parent_settings, recipe))
+                target[name] = value
+            motion = None
+            same_limits = all(row.get(k) == parent.get(k) for k in ("support_top_z_distance", "configured_flow"))
+            if incumbent is not None and same_limits:
+                merged = combine(incumbent["recipe"], recipe, replace=True)
+                if merged and _construction_key(merged) == construction:
+                    motion = merged
+            same_paths = row.get("deposition_sha256") is not None and row["deposition_sha256"] == parent.get("deposition_sha256")
+            gains.append((gain, parent_settings, recipe, same_limits and (same_paths or motion is not None), motion))
     gains.sort(key=lambda item: -item[0])
-    for leader, leader_settings in references[1:]:
-        if not _productive_trial(leader, control):
+    leaders = references[1:] if incumbent is None else [(incumbent, edits(incumbent["recipe"]))]
+    for leader, leader_settings in leaders:
+        if incumbent is None and not _productive_trial(leader, control):
             continue
-        compatible = [recipe for _, before, recipe in gains if before.items() <= leader_settings.items()]
-        joint = leader["recipe"]
-        for recipe in compatible:
-            if combined := combine(joint, recipe):
-                joint = combined
-        if joint != leader["recipe"] and key(joint) not in tried:
-            return joint, leader
-        for recipe in compatible:
-            if (joint := combine(leader["recipe"], recipe)) and key(joint) not in tried:
+        compatible = [(recipe, preferred, motion) for _, before, recipe, preferred, motion in gains
+                      if before.items() <= leader_settings.items()]
+        for preserve in ((True, False) if incumbent is not None else (False,)):
+            joint = leader["recipe"]
+            for recipe, preferred, _ in compatible:
+                if (not preserve or preferred) and (combined := combine(joint, recipe)):
+                    joint = combined
+            if joint != leader["recipe"] and key(joint) not in tried:
+                return joint, leader
+            if preserve:
+                for _, _, motion in compatible:
+                    if motion and key(motion) not in tried:
+                        return motion, leader
+        for recipe, _, _ in compatible:
+            if (joint := combine(leader["recipe"], recipe, replace=incumbent is not None)) and key(joint) not in tried:
                 return joint, leader
 
 
@@ -377,13 +392,8 @@ def _recipe_changes(state, plate, recipe):
         for oid, opts in local.items():
             if oid not in editable or not opts or any(k not in LOCAL_SETTINGS | _LOCAL_WALL_SPEEDS or not state.has_key(k) for k in opts):
                 raise ValueError(f"invalid construction override for placement {oid}")
-    for k, v in recipe.get("settings", {}).items():
-        if k in OBJECT_KEYS:
-
-            changes.extend(c for c in _build_changes(state, plate, {k: v})
-                           if k not in local.get(c.object_id, {}))
-        elif state.get_effective(k) != v:
-            changes.append(state.print_setting_change(k, v))
+    changes.extend(c for c in _build_changes(state, plate, recipe.get("settings", {}))
+                   if c.key not in local.get(c.object_id, {}))
     changes.extend(Change(k, v, oid) for oid, opts in sorted(local.items())
                    for k, v in sorted(opts.items()) if state.get_effective(k, oid) != v)
     inactive_support_keys = {"support_type", "support_on_build_plate_only"}
@@ -502,23 +512,24 @@ def _shortlist_family(recipe):
 def rank_finalists(rows, bridge_control, limit=4):
     """Shortlist distinct deposited constructions from measured search results."""
     order = sorted((r for r in rows if "score" in r), key=lambda r: (-r["score"], r["grams"], r["sha256"]))
-    finalists, alternates, representatives = [], {}, {}
+    finalists, eligible, representatives = [], [], set()
     for index, row in enumerate(order, 1):
-        print(f"  Checking finalist {index}/{len(order)} — {len(representatives)} geometry-checked", flush=True)
+        if len(representatives) < limit:
+            print(f"  Checking finalist {index}/{len(order)} — {len(representatives)} distinct builds so far", flush=True)
         issue = _bridge_start_regression(bridge_control, row)
         if issue and issue != "unmeasured bridge starts":
             row["search_bridge_rejection"] = issue
             continue
+        eligible.append(row)
+        if len(representatives) >= limit:
+            continue
         if not issue:
             identity = (_shortlist_family(row["recipe"]), row["support_top_z_distance"])
-            representative = representatives.setdefault(identity, row["sha256"])
-            if representative != row["sha256"]:
-                alternates.setdefault(representative, row)
+            if identity in representatives:
                 continue
+            representatives.add(identity)
         finalists.append(row)
-        if len(representatives) == limit:
-            break
-    return finalists, alternates
+    return finalists, eligible
 
 
 _SHELL_PATH_KEYS = {
@@ -561,13 +572,15 @@ def _recovery_affects_placement(original, candidate, plate, feature, *, rotated=
 
 
 def _build_changes(project: Project, plate: int, assignment: dict[str, str]) -> list[Change]:
+    if not assignment:
+        return []
     eligible = project.editable_objects(plate)
     print_wide = sum(bool(p["objects"]) for p in project.info()["plates"]) == 1 and eligible == {o["id"] for o in project.objects_on_plate(plate)}
     overrides = {oid: project.object_overrides(oid) for oid in sorted(eligible)}
     changes = []
     for key, value in sorted(assignment.items()):
         knob = next((k for k in A1_MINI_CATALOG if k["key"] == key), None)
-        scope = knob["scope"] if knob else "print-wide" if key == "slow_down_layer_time" else "object"
+        scope = knob["scope"] if knob else ("object" if key in OBJECT_KEYS else "print-wide")
         check_scope(key, per_object=(scope == "object"))
         if scope == "object":
             shell_min = key.replace("_shell_layers", "_shell_thickness")
@@ -586,7 +599,8 @@ def _construction_key(recipe):
         return {k: v for k, v in settings.items()
                 if not k.endswith(("_speed", "_acceleration"))
                 and not k.startswith("machine_max_acceleration_")
-                and k not in ("enable_height_slowdown", "slow_down_layer_time", "filament_max_volumetric_speed")}
+                and k not in ("enable_height_slowdown", "slow_down_layer_time", "filament_max_volumetric_speed",
+                              "wipe_distance", "retraction_minimum_travel")}
 
     base = dict(recipe, settings=structural(recipe.get("settings", {})))
     if scoped := recipe.get("object_settings"):
@@ -641,8 +655,7 @@ def _by_object(row):
 
 
 def _publication_rank(control, row, goal):
-    # Publication compares the toolpaths actually exported: rank control and finalists
-    # on replay times, since edited/variant G-code has no native slicer time of its own.
+    # Rewritten G-code has no slicer estimate, so compare replay times
     return objective_rank({**control, "time_s": control["replay_s"]},
                           {**row, "time_s": row["replay_s"]}, goal)
 
@@ -665,11 +678,11 @@ def objective_rank(control, row, goal):
     if goal == "balanced" and row.get("grams") and control.get("grams"):
         ranked["score"] *= math.sqrt(control["grams"] / row["grams"])
     elif goal == "fast":
-        # One shared timing grid (the control's tolerance) for every candidate.
+        # Use the same timing tolerance for every candidate
         tol = control.get("tolerance_s") or row.get("tolerance_s") or 1.0
         row_time = row.get("time_s") or row["replay_s"]
         snapped = max(tol, math.floor(row_time / tol + 0.5) * tol)
-        # Mass breaks timing ties only: its share stays inside one tolerance bucket.
+        # Filament only breaks ties within the same time bucket
         share = min(0.5 * row["grams"] / control["grams"], 0.5) if row.get("grams") and control.get("grams") else 0.0
         ranked["score"] = (control.get("time_s") or control["replay_s"]) / (snapped + tol * share)
     return ranked
@@ -807,7 +820,7 @@ def optimize(args):
                     if profiles and (profiles / "machine" / f"{name}.json").is_file()), {})
     bed = project_rotation.rotation_bed(project, plate)
     rotations = ([(selected[0][0], r) for r in geometry.propose_orientations(selected[0][1], bed_dimensions(bed), limit=12)]
-                 if single and bed and selected[0][0] in project.editable_objects(plate) and not regions.existing_regions(project)[2] else [])
+                 if single and bed and not project.has_paint and not regions.existing_regions(project)[2] else [])
     orca = args.slicer == "orca"
     version = slicer.orca_identity() if orca else slicer.studio_version()
     with tempfile.TemporaryDirectory(dir=output.parent) as scratch, ExitStack() as stack:
@@ -1077,7 +1090,7 @@ def run_search(
     experimental_reserve = min(4, budget // 5) if experimental_paths and path_skip is None else 0
     speed_probe = None
     _, _, protected = regions.existing_regions(project) if not locked else (None, None, set())
-    if global_ok and not locked:
+    if not locked:
         speed_probe = bridge_speed_probe(baseline, env["speed"], result.tolerance_s)
         if speed_probe is not None:
             indices = project.object_indices()
@@ -1090,9 +1103,9 @@ def run_search(
     if eligible and not locked:
         for family, recipe in seeds({"config": baseline.config, "motion": baseline.feature_motion, "resolution_s": result.tolerance_s,
                                      "solid_infill_mm3": baseline.extrusion_volume("Internal solid infill")},
-                                    env, rotations, global_ok, protected_regions=bool(protected)):
+                                    env, rotations, global_ok):
             families[family].append(recipe)
-        if global_ok and not protected:
+        if not protected:
             overrides = {k for oid in eligible for k in project.object_overrides(oid)}
             probes = motion_probes(baseline, env["speed"], overrides, result.tolerance_s, speed_probe)
             if probes:
@@ -1597,8 +1610,7 @@ def run_search(
     failures = []
 
     @timed("inner_wall_postprocess_s")
-    def postprocess(state, verified, row, analysis, trace, *, selected_replay=None):
-        original = verified.gcode_path.read_bytes()
+    def postprocess(state, verified, row, analysis, trace, original, *, selected_replay=None):
         motion, edits = {"before_quality": row["quality"]}, {}
         if orca:
             return original, analysis.total_s, motion, edits
@@ -1619,7 +1631,7 @@ def run_search(
             final = inner_walls.update_estimates(original, analysis, trace)
             inner_walls.verify_moves(original.splitlines(), final, edits)
         else:
-            if motion["source_gcode_sha256"] != digest(original):
+            if motion["source_gcode_sha256"] != row["gcode_sha256"]:
                 raise ValueError("replay source differs from the original toolpath")
         return final, seconds, motion, edits
 
@@ -1823,43 +1835,29 @@ def run_search(
     shortlist_rows = [row for row in capacity_eligible(history)
                       if "score" in row and not _unsupported_flow(row, env, control)
                       and (goal == "yolo" or _goal_floor_issue(control, row, goal) is None)]
-    order, alternates = rank_finalists(shortlist_rows, control)
-    order.insert(0, control)
-    proposals = chain(order, (r for sha, r in alternates.items() if sha in failed_finalists))
-    for proposal in proposals:
-        if proposal is not control and (used >= budget - experimental_reserve
-              or (proposal["deposition_sha256"], proposal["support_top_z_distance"]) in failed_backing):
-            continue
-        # If stock is still the winner, give its best measured motion change the last
-        # fresh slice before spending every slot on constructions that lose backing.
-        if (proposal is not control and failed_finalists and printable and printable[0]["sha256"] == control["sha256"]
-                and (proposal is order[-1] or used + 1 == budget - experimental_reserve)):
-            tried = failed_finalists | {f["sha256"] for f in fresh_scores}
-            fallback = _stock_motion_fallback(
-                (r for r in shortlist_rows if (r["deposition_sha256"], r["support_top_z_distance"]) not in failed_backing),
-                control, printable[0], tried, goal)
-            # An untried distinct finalist keeps its slice unless its family already failed or the fallback outscores it.
-            failed_families = {_shortlist_family(r["recipe"]) for r in shortlist_rows
-                               if r["sha256"] in failed_finalists}
-            if (fallback is not None and fallback is not proposal
-                    and (_shortlist_family(proposal["recipe"]) in failed_families
-                         or fallback["score"] > proposal["score"])):
-                print(f"  Trying {fallback['family']} on the stock construction after finalist rejection.", flush=True)
-                proposal = fallback
+    order, shortlist_rows = rank_finalists(shortlist_rows, control)
+    native_budget = budget - experimental_reserve
+
+    checked = {r["sha256"] for r in fresh_scores}
+    tried = {key(r["recipe"]) for r in history}
+
+    def verify_finalist(proposal, state=None):
+        nonlocal best_editable, repair_attempted
+        checked.add(proposal["sha256"])
         row = proposal
-        failed = True
         try:
-            state = build_recipe(row["recipe"])
+            if state is None:
+                state = build_recipe(row["recipe"])
             verified, a, trace, row, issue = publishable(row, state)
             if issue:
                 proposal["fresh_bridge_rejection"] = issue
                 failed_backing.add((row["deposition_sha256"], row["support_top_z_distance"]))
                 if site := row.get("backing_failure_site"):
                     proposal["backing_failure_site"] = site
-                index = next((i for i, r in enumerate(order) if r["sha256"] == proposal["sha256"]), len(order) - 1)
-                remaining = sum(1 for r in order[index + 1:]
+                # Leave enough slices for unvisited finalists before retrying a failed one
+                remaining = sum(1 for r in order
                                 if (r["deposition_sha256"], r["support_top_z_distance"]) not in failed_backing)
-                if (repair_attempted or used + 1 + remaining > budget - experimental_reserve
+                if (repair_attempted or used + 1 + remaining > native_budget
                         or (printable is not None and row["score"] <= printable[0]["score"])):
                     raise ValueError(issue)
                 retry = _bridge_repair(project, state, row, a, worker_context)
@@ -1878,18 +1876,21 @@ def run_search(
                                 warning=row["warning"], slicer_version=row["slicer_version"],
                                 filament_g=row["filament_g"], backing_repair_parent_sha256=row["sha256"])
                 state = repaired
+                checked.add(state.sha256)
                 verified, a, trace, row, issue = publishable(proposal, state)
                 if not single and not construction_repair.unchanged_placements(before_repair, row, next(iter(repair["overlap"]))):
                     raise ValueError("bridge repair changed or could not verify sibling deposition")
                 if issue:
                     raise ValueError(issue)
+            original = verified.gcode_path.read_bytes()
+            row["gcode_sha256"] = digest(original)
             if (not _lost_component_evidence(control, row)
                     and (best_editable is None or row["score"] > best_editable[0]["score"])):
                 best_editable = (row, state, verified)
             native_row, edit_rejection = row, None
             try:
                 selected_replay = []
-                final, seconds, motion, edits = postprocess(state, verified, row, a, trace, selected_replay=selected_replay)
+                final, seconds, motion, edits = postprocess(state, verified, row, a, trace, original, selected_replay=selected_replay)
                 if edits:
                     metrics = replay_edited(state, verified, row, final, a,
                                                           next(iter(selected_replay), None))
@@ -1913,25 +1914,56 @@ def run_search(
             if edit_rejection:
                 record_failure({"family": native_row["family"], "sha256": state.sha256,
                                 "reason": edit_rejection, "stage": "inner-wall edit"}, deduplicate=True)
-                final, row = verified.gcode_path.read_bytes(), native_row
+                final, row = original, native_row
                 seconds, edits, motion = a.total_s, {}, {"reason": "native fallback", "edit_rejection": edit_rejection}
                 row, bridge_issue, issue = evaluate_publication(row, final, seconds, motion, False)
 
-            if not issue and not bridge_issue:
-                if row["sha256"] != control["sha256"]:
-                    fresh_scores.append({"sha256": row["sha256"], "score": row["score"]})
             if issue:
                 proposal["fresh_bridge_rejection"] = issue
-                record_failure({"family": row["family"], "sha256": row["sha256"], "reason": issue}, deduplicate=True)
-                print(f"  Publication failed for {row['family']}: {issue}", flush=True)
-            failed = bool(issue)
+                raise ValueError(issue)
+            if not bridge_issue and row["sha256"] != control["sha256"]:
+                fresh_scores.append({"sha256": row["sha256"], "score": row["score"]})
         except ERRORS as exc:
             record_failure({"family": proposal["family"], "sha256": proposal["sha256"], "reason": str(exc)}, deduplicate=True)
             print(f"  Publication failed for {proposal['family']}: {exc}", flush=True)
-        if failed:
             failed_finalists.add(proposal["sha256"])
 
-    if experimental_paths and path_skip is None and printable:
+    def verify_finalists():
+        while used < native_budget and (order or not search_stopped()):
+            row = order.pop(0) if order else None
+            gains = [r for r in shortlist_rows if r["sha256"] not in failed_finalists
+                     and (r["deposition_sha256"], r["support_top_z_distance"]) not in failed_backing]
+            available = [r for r in gains if r["sha256"] not in checked]
+            if row is not None and row not in available:
+                continue
+            winner = printable[0] if printable else control
+            if winner["sha256"] == control["sha256"]:
+                if row is None or (failed_finalists and used + 1 == native_budget):
+                    fallback = _stock_motion_fallback(available, control, winner, set(), goal)
+                    if fallback and (row is None or _publication_rank(control, fallback, goal)["score"]
+                                     > _publication_rank(control, row, goal)["score"]):
+                        row = fallback
+            elif row is None and (pair := measured_gain_pair(gains, control, tried, incumbent=winner)):
+                recipe, _ = pair
+                tried.add(key(recipe))
+                try:
+                    state = build_recipe(recipe)
+                except ERRORS as exc:
+                    print(f"  Skipping combination: {exc}", flush=True)
+                    continue
+                if state.sha256 not in seen and state.sha256 not in checked and state.sha256 != winner["sha256"]:
+                    print(f"  Trying measured gains on the verified {winner['family']} recipe: {key(recipe)}", flush=True)
+                    verify_finalist(dict(recipe=recipe, sha256=state.sha256, family="measured combination",
+                                         warning=winner["warning"], slicer_version=winner["slicer_version"],
+                                         filament_g=winner["filament_g"]), state)
+                continue
+            if row is None and not available:
+                return
+            verify_finalist(row or available[0])
+
+    verify_finalist(control)
+    verify_finalists()
+    if not search_stopped() and experimental_paths and path_skip is None and printable:
         parent, state, verified = printable
         if not parent.get("toolpath_strategy"):
             try:
@@ -1956,6 +1988,12 @@ def run_search(
                 record_failure({"family": parent["family"], "sha256": state.sha256,
                                 "reason": str(exc), "stage": "experimental toolpaths"})
                 print(f"  Experimental toolpaths failed: {exc}", flush=True)
+
+    if native_budget < budget and not search_stopped():
+        native_budget = budget
+        order.clear()
+        verify_finalists()
+
     best_editable = printable or best_editable
     if not best_editable:
         best_editable = ({**control, "editable_fallback": "original project, printable verification failed"}, project, result)

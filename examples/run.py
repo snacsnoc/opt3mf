@@ -50,8 +50,10 @@ def run_optimized(cases: list[Path], work: Path, budget: int, goal: str = "fast"
             if record["budget_used"] > budget:
                 raise RuntimeError(f"{source.name} plate {index} exceeded its optimization budget")
             optimized = Project(out)
-            if lost := original.locked_objects - optimized.locked_objects:
-                raise RuntimeError(f"{source.name} lost object locks: {sorted(lost)}")
+            before, after = ({o["id"] for o in p.info()["objects"] if o.get("has_modifiers")}
+                             for p in (original, optimized))
+            if lost := before - after:
+                raise RuntimeError(f"{source.name} lost modifiers on objects: {sorted(lost)}")
             for other in plates:
                 if other["plate"] == index:
                     continue

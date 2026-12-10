@@ -735,7 +735,6 @@ class Project:
         self.plain_plates: list[dict] = []
         self.has_gcode = False
         self.has_paint = False
-        self.locked_objects: set[str] = set()
         self.scene_xml = ""
         self.model_path: str | None = None
         self._root_cache: ET.Element | None = None
@@ -758,7 +757,6 @@ class Project:
                     else:
                         scene = _settings_parent.scene_xml
                         self.has_paint = _settings_parent.has_paint
-                        self.locked_objects.update(_settings_parent.locked_objects)
                         self._validated_members.update(name for name in _settings_parent._validated_members
                                                        if name.endswith(".model"))
                     if PROJECT_SETTINGS in names and MODEL_SETTINGS in names:
@@ -772,7 +770,7 @@ class Project:
                         self.model_xml = zf.read(MODEL_SETTINGS).decode("utf-8")
                         self.scene_xml = scene
                         if _settings_parent is None:
-                            self._detect_locked_objects(zf)
+                            self._root()
                     elif self.model_path:
                         self.kind = "geometry_3mf"
                         self.plain_model_xml = scene
@@ -846,7 +844,7 @@ class Project:
         return [objects[oid] for oid in dict.fromkeys(ids) if oid in objects]
 
     def editable_objects(self, plate: int) -> set[str]:
-        return {o["id"] for o in self.objects_on_plate(plate)} - set(self.has_shared_objects_across_plates(plate)) - self.locked_objects
+        return {o["id"] for o in self.objects_on_plate(plate)} - set(self.has_shared_objects_across_plates(plate))
 
     def has_key(self, key: str) -> bool:
         return key in self.print_settings
@@ -932,39 +930,6 @@ class Project:
                     _edit_object_metadata(o, edits)
             replaced[MODEL_SETTINGS] = _xml_bytes(root)
         return replaced
-
-    def _detect_locked_objects(self, archive: zipfile.ZipFile) -> None:
-        if (root := self._root()) is None:
-            return
-        self.locked_objects.update(
-            obj.get("id") for obj in root.findall("object")
-            if any(part.get("subtype") in MODIFIER_SUBTYPES for part in obj.findall("part"))
-        )
-        if not self.has_paint:
-            return
-
-        parents: dict[tuple[str, str], set[tuple[str, str]]] = {}
-        painted: set[tuple[str, str]] = set()
-        for name in archive.namelist():
-            if not name.endswith(".model"):
-                continue
-            for obj in ET.fromstring(archive.read(name)).findall("./{*}resources/{*}object"):
-                source = (name, obj.get("id"))
-                if any(attr.rsplit("}", 1)[-1].startswith(PAINT_ATTRS)
-                       for node in obj.iter() for attr in node.attrib):
-                    painted.add(source)
-                for comp in obj.findall("./{*}components/{*}component"):
-                    parents.setdefault((component_path(name, comp), comp.get("objectid")), set()).add(source)
-
-        pending = list(painted)
-        while pending:
-            for parent in parents.get(pending.pop(), set()) - painted:
-                painted.add(parent)
-                pending.append(parent)
-        self.locked_objects.update(oid for name, oid in painted if name == self.model_path)
-
-    def is_object_locked(self, object_id: str) -> bool:
-        return object_id in self.locked_objects
 
     def has_shared_objects_across_plates(self, plate_idx: int) -> list[str]:
         others = {oid for plate in self.info()["plates"] if plate["plate"] != plate_idx

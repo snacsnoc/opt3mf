@@ -21,8 +21,6 @@ def _region_overrides(project: Project, triangles_by_obj: dict,
     # *position* of the printable object, not by its object id.
     indices = project.object_indices()
     for obj_id, triangles in triangles_by_obj.items():
-        if project.is_object_locked(obj_id):
-            continue
         index = indices.get(str(obj_id))
         if index is None or index in protected:
             continue

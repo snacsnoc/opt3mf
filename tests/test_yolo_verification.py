@@ -101,6 +101,14 @@ class TestYoloVerification(unittest.TestCase):
                 quality.solid_backing(a, limits=(.5, 20., 10.), split_bridge_ends=True, failed_bridge_layer=site)
                 self.assertEqual(site, [(.4, .2, 2, 2)])
 
+    def test_bridge_return_starts_unsupported(self):
+        a = roads([(0, 0, 1, 0), (0, 1, 1, 1), (0, 0, 8, 0), (8, 0, 8, 1), (8, 1, 0, 1)])
+        a.features, a.feat = ["Inner wall", "Bridge"], [0, 0, 1, 1, 1]
+        a.z0 = a.z1 = [.2, .2, .4, .4, .4]
+        a.config = {}
+        unbacked, _, _ = quality.solid_backing(a, split_bridge_ends=True)
+        self.assertGreater(unbacked, 6)
+
     def test_overlapping_3mf_components_keep_real_openings(self):
         if find_spec("pyclipper") is None:
             self.skipTest("requires pyclipper")
@@ -127,6 +135,17 @@ class TestYoloVerification(unittest.TestCase):
                 check_geometry(project, 1, a)
             self.assertEqual(failure.exception.feature["object_id"], "1")
 
+
+    def test_missing_top_requires_a_printable_section(self):
+        a = _attach_geometry_meta(roads([(0, 0, 1, 0)]))
+        a.layers = [{"z": .2, "h": .2}, {"z": .4, "h": .2}]
+        tip = box_triangles(1, .1, .35)
+        with patch("opt3mf.geometry.iter_placement_triangles", return_value=[("1", [tip])]) as mesh:
+            check_geometry(_dummy_project(), 1, a)
+            shelf = [tuple((x, y, z + .19) for x, y, z in face) for face in box_triangles(1, 2, .095)]
+            mesh.return_value = [("1", [tip, shelf])]
+            with self.assertRaisesRegex(ValueError, "no deposited paths"):
+                check_geometry(_dummy_project(), 1, a)
 
     def test_load_path_continuity_necking_and_bending(self):
         cases = [

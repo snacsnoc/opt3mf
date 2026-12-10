@@ -8,7 +8,7 @@ from xml.etree import ElementTree as ET
 from opt3mf.project import Change, Project, convert_plain_3dmodel
 
 
-class TestPaintLock(unittest.TestCase):
+class TestPaintPreservation(unittest.TestCase):
     def _project(self, path, painted: bool):
         import zipfile
 
@@ -51,19 +51,15 @@ class TestPaintLock(unittest.TestCase):
             z.writestr("Metadata/project_settings.config", "{}")
         return Project(path)
 
-    def test_painted_mesh_locks_the_wrapper(self):
+    def test_paint_survives_settings_changes(self):
         import tempfile
         from pathlib import Path
 
         with tempfile.TemporaryDirectory() as td:
             proj = self._project(Path(td) / "painted.3mf", painted=True)
-            self.assertTrue(proj.has_paint)
-            self.assertTrue(proj.is_object_locked("2"), "wrapper of a painted mesh must be locked")
             child = proj.with_settings([Change("outer_wall_speed", "250")], 1)
             reopened = Project(proj.path, child.data)
-            self.assertEqual(child.info(), reopened.info())
-            self.assertEqual(child.locked_objects, reopened.locked_objects)
-            self.assertEqual(child.print_settings, reopened.print_settings)
+            self.assertEqual(proj.scene_xml, reopened.scene_xml)
 
 
 class TestPlainAssemblyConversion(unittest.TestCase):

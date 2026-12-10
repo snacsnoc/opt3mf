@@ -539,6 +539,24 @@ def _check_placement_sections(oid, mesh, spans, roads, coverage, schedule, layer
                               transitions, closing_radius=0, baseline_openings=()):
     checked = verified_sections = 0
     diagnostics = {"unresolved_island_sections": 0, "unresolved_mesh_sections": 0}
+    top = max((hi for _, hi in spans), default=0)
+    layer = min((hi - lo for lo, hi in spans if hi == top), default=0)
+    if layer and required:
+        lo, hi = required[-1]
+        gap = hi - top
+        # A taper can end between layers without leaving a printable island on the next one.
+        next_h = min((row["h"] for row in layers if row["h"] > 0
+                      and abs(row["z"] - row["h"] - top) < 0.001), default=0)
+        if lo < top and layer / 2 + 0.001 < gap < min(layer, next_h) and gap > next_h / 2:
+            rings = _section_rings(components, top + next_h / 2)
+            if rings:
+                section_integrity(rings, [], nozzle, z=top + next_h / 2)
+                # A shelf below the layer midpoint can disappear from that section.
+                ledges = {a[2] for a, b, c in mesh if top + .001 < a[2] <= hi and a[2] == b[2] == c[2]}
+                for height in sorted(ledges):
+                    z = height - .001
+                    section_integrity(_section_rings(components, z), [], nozzle, z=z)
+                required = [*required[:-1], (lo, top)]
     _check_z_coverage(required, spans)
     if schedule:
         # Native feature markers survive missing extrusion. The slabs must also span the

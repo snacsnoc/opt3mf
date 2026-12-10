@@ -205,7 +205,6 @@ class Opt3mfTests(unittest.TestCase):
             '<plate><metadata key="plater_id" value="1"/><model_instance><metadata key="object_id" value="2"/></model_instance></plate></config>'
         )
         mod = Project("mod.3mf", data=Project("o.3mf", data=_synthetic_3mf()).repack({MODEL_SETTINGS: mod_xml.encode()}))
-        self.assertTrue(mod.is_object_locked("2"))
         self.assertTrue(mod.info()["objects"][0]["has_modifiers"])
 
 

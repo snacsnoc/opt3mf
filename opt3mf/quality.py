@@ -179,6 +179,9 @@ def solid_backing(a, *, limits=None, failed_bridge_layer=None, split_bridge_ends
         while j < len(layer):
             start = j
             i = layer[start]
+            bridge = a.features[a.feat[i]] == "Bridge"
+            if bridge:
+                sx, sy = a.x1[i] - a.x0[i], a.y1[i] - a.y0[i]
             bottom = round(z - a.height[i], 3)
             j += 1
             while j < len(layer):
@@ -186,6 +189,11 @@ def solid_backing(a, *, limits=None, failed_bridge_layer=None, split_bridge_ends
                 if (k != prev + 1 or a.feat[k] != a.feat[i] or abs(a.height[k] - a.height[i]) > 0.002
                         or math.hypot(a.x1[prev] - a.x0[k], a.y1[prev] - a.y0[k]) > 0.001):
                     break
+                if bridge:
+                    dx, dy = a.x1[k] - a.x0[k], a.y1[k] - a.y0[k]
+                    px, py = a.x1[prev] - a.x0[prev], a.y1[prev] - a.y0[prev]
+                    if dx * px + dy * py < 0 or dx * sx + dy * sy < 0:
+                        break
                 j += 1
             run = layer[start:j]
             lower = lower_grid(bottom)
@@ -198,7 +206,7 @@ def solid_backing(a, *, limits=None, failed_bridge_layer=None, split_bridge_ends
             span = worst = 0
             category = 0
             if bottom > 0.002:
-                if a.features[a.feat[i]] == "Bridge" and backed(i, a.x0[i], a.y0[i]):
+                if bridge and backed(i, a.x0[i], a.y0[i]):
                     if backed(last, a.x1[last], a.y1[last]):
                         category = 1
                     elif split_bridge_ends:
