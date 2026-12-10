@@ -334,5 +334,3 @@ def direction_options(project, plate, analysis, control, env, eligible, protecte
     if not objects:
         return
     yield {"objects": objects}
-
-

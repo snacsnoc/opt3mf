@@ -292,8 +292,7 @@ def comparison(project, input_sha, plate, baseline, depth, *, baseline_memo=None
             if oid not in signatures:
                 signatures[oid] = deposition_digest(view), hashlib.sha256(view.width).digest()
             sig = (oid, *signatures[oid], pose, shift)
-            # Quality depends on geometry, widths, layers and features (all in sig's
-            # deposition digest) plus seam count -- never on timing.
+            # Speed changes alone do not invalidate the quality cache
             qkey = (*sig, len(getattr(view, "seam_x", ())))
             if stock is not None and oid in stock.get("sections", {}):
                 sections_by_geom[sig] = stock["sections"][oid]
@@ -384,7 +383,3 @@ def comparison(project, input_sha, plate, baseline, depth, *, baseline_memo=None
         return result
 
     return compare, None
-
-
-
-

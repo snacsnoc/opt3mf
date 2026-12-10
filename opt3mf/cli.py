@@ -44,7 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="budget for baseline slices, candidate evaluations, and verification. Cached candidates count. "
                         "Defaults to 30 for ordinary goals and 200 for YOLO")
     p.add_argument("-o", "--output", type=Path,
-                   help="editable .3mf destination (ordinary goals also support raw .gcode). "
+                   help="editable .3mf or raw .gcode destination. "
                         "Default: an uppercase goal suffix beside the input, e.g. part_BALANCED.3mf")
     p.add_argument("--slicer", choices=("bambu", "orca"), default="bambu", help="slicer CLI (default: bambu)")
     p.add_argument("--plate", type=int, default=1, metavar="N", help="plate to optimize (default: 1)")
@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     advanced.add_argument("--no-optimize-inner-walls", dest="optimize_inner_walls", action="store_false",
                           default=None, help="disable automatic inner-wall replay")
     advanced.add_argument("--allow-reorient", action="store_true",
-                   help="redundant: YOLO tries eligible orientations automatically in every mode")
+                   help="redundant, the search already tries eligible orientations")
     regions = p.add_argument_group(
         "Regional settings",
         "Automatic by default. Regional trials are eligible with at least six\n"

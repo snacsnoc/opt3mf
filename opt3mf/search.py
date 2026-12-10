@@ -220,7 +220,3 @@ def wall_pairs(nozzle: float):
     if nozzle > 0:
         for count, ratio in ((2, 1.5), (2, 1.75), (3, 1.5), (2, 1.25), (3, 1.75), (3, 1.25), (1, 1.5), (4, 1.25)):
             yield count, round(nozzle * ratio, 3)
-
-
-
-

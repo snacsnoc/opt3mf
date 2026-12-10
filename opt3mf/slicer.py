@@ -655,5 +655,3 @@ def check_fresh_slice(result: SliceResult, record: dict) -> None:
             issues.append("filament IDs differ from provenance")
     if issues:
         raise RuntimeError(f"verification failed on plate {result.plate}: " + ", ".join(issues))
-
-

@@ -333,7 +333,6 @@ def check_load_paths(parent, candidate):
 
 
 def rank(control, candidate):
-    # Rank on the slicer's own predicted time; replay is a fallback for synthetic rows.
     speed = (control.get("time_s") or control["replay_s"]) / (candidate.get("time_s") or candidate["replay_s"])
     ratios = [v / b if b is not None and b > 0 and v is not None else None
               for b, v in zip(control["sections"], candidate["sections"], strict=True)]

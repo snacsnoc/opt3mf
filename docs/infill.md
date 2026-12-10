@@ -18,7 +18,7 @@ The redistribution trial put material in the intended region, but reduced the we
 
 Changing the whole-part raster to 0° at stock density saved 111 seconds in replay while keeping almost the same section modulus. At 18% density, the same direction improved the section estimate while using more filament. The existing raster search already included the stock-density recipe.
 
-The mesh stress field guides candidate generation. The section values above come from the deposited geometry and describe how material is arranged around the bending axis at the weakest comparable section. Stiffness, bond strength and failure load were not physically measured.
+The section values above come from the deposited geometry and describe how material is arranged around the bending axis at the weakest comparable section. Stiffness, bond strength and failure load were not physically measured. The redistribution and voxel-stiffness trials below are historical: both were removed because their measured benefit was within noise and cannot be validated physically.
 
 ## Ranking raster directions
 
@@ -28,9 +28,9 @@ On a fixture with 3 mm steps, replay took 581.5 s at 0°, 604.0 s at 45°, and 6
 
 The angle search also checks intermediate headings because a part's long axis can fall between 0°, 45° and 90°. Studio still slices the proposed angle to establish whether it produces a faster path.
 
-## Capacity and stiffness
+## Capacity and stiffness (historical trials)
 
-The weakest section alone doesn't describe how much the bracket bends. The section scorer also calculates the second moment of area. Combining that with the bending load along the fixture span gives a compliance estimate, including the regions that lost material.
+The weakest section alone doesn't describe how much the bracket bends. These removed trials also estimated bending compliance from section second moments and voxel density-weighted stiffness, including the regions that lost material.
 
 | Same slices | Weakest section modulus | Section-based stiffness | Density-weighted voxel stiffness |
 | --- | ---: | ---: | ---: |
@@ -43,7 +43,7 @@ The 0° raster retained nearly all of the weakest section modulus while its sect
 
 The voxel range comes from changing how deposited density maps to stiffness on a 6 mm grid. For the 90° raster, even the direction of the predicted stiffness change depends on which model we use.
 
-After parsing, the section estimate took about 20–30 ms per slice. The voxel calculation took about half a second, mostly mapping deposition onto the grid. Balanced can use the section-based bending estimate for declared loads while retaining its deposited-capacity floor.
+After parsing, the section estimate took about 20–30 ms per slice. The voxel calculation took about half a second, mostly mapping deposition onto the grid.
 
 A matched load-deflection test of the control and 0° raster would check the predicted stiffness difference. These results alone don't establish physical strength or functional equivalence.
 

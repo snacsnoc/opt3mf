@@ -12,9 +12,6 @@ classifiers = ["Operating System :: MacOS :: MacOS X"]
 license = "GPL-3.0-only"
 dependencies = ["pyclipper>=1.4,<2"]
 
-[project.optional-dependencies]
-experimental = ["scipy>=1.11,<2"]
-
 [project.scripts]
 opt3mf = "opt3mf.cli:main"
 
