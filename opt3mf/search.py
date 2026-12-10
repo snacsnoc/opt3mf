@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from math import ceil, inf, pi
+from math import inf, pi
 
 from .gcode import _first
 from .project import OBJECT_KEYS, Project
@@ -81,38 +81,6 @@ _TIME_ROLES = {
     **_SHELL_ROLES, **dict.fromkeys(_INFILL_KEYS, ("Sparse infill",)),
     "wall_loops": ("Inner wall",), "support_type": ("Support", "Support interface", "Support transition"),
 }
-_VOLUME_ROLES = {
-    **_SHELL_ROLES, **dict.fromkeys((*_INFILL_KEYS, "infill_direction"), ("Sparse infill",)),
-    "wall_loops": ("Inner wall", "Outer wall"), "inner_wall_line_width": ("Inner wall",),
-}
-_FAMILIES = {
-    **dict.fromkeys((*_INFILL_KEYS, "infill_direction"), "infill"),
-    **dict.fromkeys(("wall_loops", "inner_wall_line_width", "outer_wall_line_width"), "walls"),
-    **dict.fromkeys(("layer_height", "top_shell_layers", "bottom_shell_layers"), "layers"),
-}
-
-
-def _knob_family(key: str) -> str:
-    if key.endswith(("_speed", "_acceleration")):
-        return key.rsplit("_", 1)[1]
-    return "support" if key.startswith("support_") or key == "enable_support" else _FAMILIES.get(key, key)
-
-
-def _shell_count(thickness: float, height: float, first: float) -> int:
-    return max(1, 1 + ceil((thickness - first) / height - 1e-9)) if thickness > 0 else 0
-
-
-def _first_shell_height(settings: dict, face: str, height: float) -> float:
-    return float(settings.get("initial_layer_print_height") or height) if face == "bottom" else height
-
-
-def shell_thickness(settings: dict, face: str) -> float:
-    height = float(settings["layer_height"])
-    first = _first_shell_height(settings, face, height)
-    layers = max(int(settings[f"{face}_shell_layers"]), _shell_count(float(settings.get(f"{face}_shell_thickness") or 0), height, first))
-    return first + (layers - 1) * height if layers else 0.0
-
-
 def raster_trials(motion, resolution_s):
     sparse = motion.get("Sparse infill", {})
     if sparse.get("acceleration_s", 0) > max(resolution_s, sparse.get("near_cap_s", 0)):
@@ -240,14 +208,6 @@ def recoverable_seconds(knob: dict, value: str, analysis: dict, *, cruise_only=T
     if key == "layer_height" and new > 0:
         return seconds * max(0, 1 - old / new)
     return seconds * max(0, 1 - new / old) if old > 0 and key in _STRUCTURAL_KNOBS else 0.10 * seconds
-
-
-def material_prior(knob, analysis):
-    key = knob["key"]
-    volumes = {**analysis.get("volumes", {}), "Support": analysis.get("support_mm3") or 0}
-    total = sum(volumes.values())
-    roles = ("Support",) if _knob_family(key) == "support" else _VOLUME_ROLES.get(key, ())
-    return 0.05 * sum(volumes.get(role, 0) for role in roles) / total if total else 0
 
 
 def check_scope(key: str, per_object: bool) -> None:

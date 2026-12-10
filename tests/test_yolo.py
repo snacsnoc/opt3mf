@@ -21,17 +21,6 @@ class YoloTests(unittest.TestCase):
                 self.assertIn("200", [speed for _, _, speed, _ in search.scoped_wall_speeds(
                     *args, allow_overrides=True)])
 
-    def test_pending_counts_as_coverage_without_measured_gain(self):
-        walls = [{"settings": {"wall_loops": str(n)}} for n in (2, 3)]
-        surfaces = [{"settings": {"top_surface_speed": str(v)}} for v in (250, 200)]
-        families = {"walls": walls, "surface": surfaces}
-        pending = [{"family": "walls", "recipe": walls[0], "score": 100}]
-        self.assertEqual(yolo.next_trial(families, [], pending=pending), ("surface", surfaces[0]))
-        measured = [{"family": "surface", "recipe": surfaces[0], "score": 1, "gcode_sha256": "done"}]
-        self.assertEqual(yolo.next_trial(families, measured, pending=pending), ("surface", surfaces[1]))
-        self.assertEqual(yolo.next_trial({"walls": walls}, [], pending=pending), ("walls", walls[1]))
-        self.assertEqual(yolo.next_trial({"walls": walls}, [], pending=()), ("walls", walls[0]))
-
     def test_measured_cooling_and_motion_gains_combine(self):
         stock = {"sha256": "stock", "recipe": {}, "score": 1, "replay_s": 100, "tolerance_s": 1}
         parents = [
@@ -69,6 +58,15 @@ class YoloTests(unittest.TestCase):
         stock = {"peak_replay_flow_by_tool": {"0": 22, "1": 12}}
         self.assertIn("tool 1", yolo._unsupported_flow({"peak_commanded_flow_by_tool": {"1": 20}}, multi, stock))
 
+    def test_publication_rank_uses_replay_not_slicer_time(self):
+        control = {"sections": [1.0], "time_s": 1000, "replay_s": 1000, "grams": 10, "tolerance_s": 10}
+        slicer_fast = {**control, "time_s": 800, "replay_s": 1000}
+        replay_fast = {**control, "time_s": 1000, "replay_s": 800}
+        self.assertGreater(yolo.objective_rank(control, slicer_fast, "yolo")["score"],
+                           yolo.objective_rank(control, replay_fast, "yolo")["score"])
+        self.assertGreater(yolo._publication_rank(control, replay_fast, "yolo")["score"],
+                           yolo._publication_rank(control, slicer_fast, "yolo")["score"])
+
     def test_goal_floor_rejects_placement_regressions(self):
         quality = {"v": 18, "walls": {"area_mm2": 10, "seams_per_100mm": 5}}
         control = {"sections": [1.0], "quality": quality, "weakest_capacity_ratio": 1.0, "grams": 10}
@@ -81,6 +79,19 @@ class YoloTests(unittest.TestCase):
         self.assertIn("placement quality 90", yolo._goal_floor_issue(control, weak_piece, "balanced"))
         clean = {**control, "piece_quality_worst": 99, "weakest_capacity_ratio": 0.99}
         self.assertIsNone(yolo._goal_floor_issue(control, clean, "balanced"))
+
+    def test_stock_motion_fallback_compares_on_replay_time(self):
+        quality = {"air": {"bridge_anchors": {"unsupported_start": {"paths": 0}, "neither_end": {"paths": 0}}}}
+        control = {"recipe": {}, "sections": [1.0], "time_s": 1000, "replay_s": 1000, "grams": 10,
+                   "tolerance_s": 10, "quality": quality, "score": 1.0, "sha256": "stock"}
+        incumbent = {**control, "sha256": "incumbent", "time_s": 900, "replay_s": 900, "score": 1.054}
+        motion = {"settings": {"inner_wall_speed": "350"}}
+        slicer_fast = {**control, "sha256": "a", "score": 1.20, "time_s": 700, "replay_s": 950,
+                       "geometry_feasible": True, "recipe": motion}
+        replay_fast = {**control, "sha256": "b", "score": 1.10, "time_s": 900, "replay_s": 800,
+                       "geometry_feasible": True, "recipe": motion}
+        pick = yolo._stock_motion_fallback([slicer_fast, replay_fast], control, incumbent, set())
+        self.assertEqual(pick["sha256"], "b")
 
     def test_flow_extrapolation_with_hard_machine_bounds(self):
         cfg = dict(

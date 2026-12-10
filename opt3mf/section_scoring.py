@@ -333,7 +333,8 @@ def check_load_paths(parent, candidate):
 
 
 def rank(control, candidate):
-    speed = control["replay_s"] / candidate["replay_s"]
+    # Rank on the slicer's own predicted time; replay is a fallback for synthetic rows.
+    speed = (control.get("time_s") or control["replay_s"]) / (candidate.get("time_s") or candidate["replay_s"])
     ratios = [v / b if b is not None and b > 0 and v is not None else None
               for b, v in zip(control["sections"], candidate["sections"], strict=True)]
     known = [r for r in ratios if r is not None]
@@ -344,5 +345,5 @@ def rank(control, candidate):
         "physical_strength": "UNKNOWN", "print_yield": "UNKNOWN",
         "unknown_cases": [i for i, r in enumerate(ratios) if r is None],
         "ranking_basis": "neutral only for unknown cases; physical capacity unmeasured",
-        "break_even_capacity_at_equal_yield": candidate["replay_s"] / control["replay_s"],
+        "break_even_capacity_at_equal_yield": (candidate.get("time_s") or candidate["replay_s"]) / (control.get("time_s") or control["replay_s"]),
     }

@@ -332,96 +332,6 @@ def _absent_motion_feature(recipe, reference, config):
     return bool(motion and times and "Sparse infill" not in motion and "Sparse infill" not in times)
 
 
-def _proposal_prior(recipe, reference, config):
-    from .search import A1_MINI_CATALOG, _flow_speed_ceiling, material_prior, native_motion_catalog, recoverable_seconds
-
-    if reference is None or recipe.keys() != {"settings"}:
-        return None
-    original = reference.get("recipe", {})
-    if original.keys() - {"settings"}:
-        return None
-    parent_settings = original.get("settings", {})
-    child_settings = recipe["settings"]
-    changed = parent_settings.keys() | child_settings.keys()
-    effective = {k: str(v) if isinstance(v, (int, float)) else v
-                 for k, v in {**config, **parent_settings}.items()}
-    analysis = {"config": effective, "feature_s": reference.get("feature_s", {}),
-                "bottlenecks": reference.get("feature_motion", {}),
-                "volumes": reference.get("volume_by_feature", {}),
-                "support_mm3": reference.get("support_mm3", reference.get("volume_by_feature", {}).get("Support")),
-                "flow": {"cap": reference.get("configured_flow", _first(effective, "filament_max_volumetric_speed"))}}
-    seconds = reference.get("replay_s", 0)
-    if seconds <= 0:
-        return None
-    priors = []
-    for knob in A1_MINI_CATALOG:
-        name = knob["key"]
-        if name not in changed or name not in effective:
-            continue
-        feature = knob.get("feature")
-        if feature and feature not in analysis["feature_s"] and feature not in analysis["bottlenecks"]:
-            continue
-        target = child_settings.get(name, config.get(name))
-        if target is None:
-            continue
-        value = str(target)
-        if value == str(effective[name]):
-            continue
-        if (name == "filament_max_volumetric_speed" and not analysis["bottlenecks"]
-                or name.endswith("_acceleration") and knob.get("feature") not in analysis["bottlenecks"]):
-            continue
-        if name.endswith(("_speed", "_acceleration")):
-            try:
-                if float(value) < float(effective[name]):
-                    continue
-            except (ValueError, TypeError):
-                continue
-        # Bound this proposal even when the parent already exceeds the stock catalog speeds.
-        bounded = native_motion_catalog([{**knob, "values": [value]}], effective, set())
-        if not bounded:
-            continue
-        if name in ("top_surface_speed", "outer_wall_speed"):
-            bounded[0]["speed_ceiling"] = _flow_speed_ceiling(effective, name, math.inf)
-        volume_share = (sum(analysis["volumes"].values()) / reference["plate_volume_mm3"]
-                        if reference.get("plate_volume_mm3") else 1)
-        priors.append(min(.25, recoverable_seconds(bounded[0], value, analysis, cruise_only=False) / seconds)
-                      + material_prior(knob, analysis) * volume_share)
-    return max(priors) if priors else None
-
-
-def next_trial(families, history, *, exclude=None, family_weights=None, relevance=None, family_gains=None,
-               pending=()):
-    tried = {key(r["recipe"]) for r in chain(history, pending)}
-    counts, peak = Counter(r["family"] for r in pending), defaultdict(float)
-    for r in history:
-        if r.get("gcode_sha256") or "score" in r:
-            counts[r["family"]] += 1
-        if "score" in r:
-            peak[r["family"]] = max(peak[r["family"]], r["score"])
-    if family_gains is not None:
-        peak = defaultdict(float, family_gains)
-    measured_settings = {k for row in history if "score" in row and row.get("gcode_sha256")
-                         for k in row["recipe"].get("settings", {})}
-    exploration = 2 * math.log(2 + counts.total())
-    options = []
-    for family, recipes in families.items():
-        pool = recipes() if callable(recipes) else recipes
-        if (recipe := next((r for r in pool if key(r) not in tried and (exclude is None or not exclude(r))), None)) is not None:
-            v = counts[family]
-            settings = recipe.get("settings", {})
-            # Break equal exploration scores with an unmeasured, isolated setting.
-            isolated = (not v and recipe.keys() == {"settings"} and len(settings) == 1
-                        and measured_settings.isdisjoint(settings))
-            prior = relevance(family, recipe) if relevance else None
-            score = peak[family] * (family_weights or {}).get(family, 1) + math.sqrt(exploration / (1 + v))
-            options.append((v == 0, score, isolated, prior, family, recipe))
-    if not options:
-        return None
-    estimates = [prior for _, _, _, prior, _, _ in options if prior is not None and prior > 0]
-    neutral = sum(estimates) / len(estimates) if estimates else 0
-    return max(options, key=lambda o: (o[0], o[1] + (neutral if o[3] is None else o[3]), o[2]))[-2:]
-
-
 def _unsupported_flow(row, env, control):
     replay = row.get("peak_replay_flow_by_tool", {})
     uncertain = row.get("uncertain_motion_flow_by_tool", {})
@@ -456,17 +366,6 @@ def _mark_failure(row, exc):
     if isinstance(exc, MachineLimitError):
         row["machine_feasible"] = False
     row["reason"] = str(exc)
-
-
-def _search_feedback(row, reference, feasible, measured_hashes, measured_deposition):
-    deposition = (row.get("deposition_sha256"), row.get("replay_s"), row.get("grams"))
-    novel = row.get("gcode_sha256") not in measured_hashes and (
-        not deposition[0] or deposition not in measured_deposition)
-    productive = reference is not None and feasible and novel and _productive_trial(row, reference)
-    gain = None
-    if reference is not None and "score" in row:
-        gain = (row["score"] - reference["score"]) / abs(reference["score"] or 1) if productive else 0
-    return novel, productive, gain
 
 
 def _recipe_changes(state, plate, recipe):
@@ -699,12 +598,16 @@ def _construction_key(recipe):
     return key(base)
 
 
-def _stock_motion_fallback(rows, control, incumbent, tried):
+def _stock_motion_fallback(rows, control, incumbent, tried, goal="yolo"):
+    # Search scores use slicer time and verified scores use replay time.
     stock = _construction_key(control["recipe"])
-    return min((r for r in rows if r["sha256"] not in tried and r["score"] > incumbent["score"]
+    incumbent_score = _publication_rank(control, incumbent, goal)["score"]
+    return min((r for r in rows if r["sha256"] not in tried
+                and _publication_rank(control, r, goal)["score"] > incumbent_score
                 and r.get("geometry_feasible") and not _bridge_start_regression(control, r)
                 and _construction_key(r["recipe"]) == stock),
-               key=lambda r: (-r["score"], r["grams"], r["sha256"]), default=None)
+               key=lambda r: (-_publication_rank(control, r, goal)["score"], r["grams"], r["sha256"]),
+               default=None)
 
 
 def _placement_comparison(project, input_sha, plate, baseline, objects, stock=None):
@@ -737,6 +640,13 @@ def _by_object(row):
     return (row.get("deposited_capacity") or {}).get("by_object") or None
 
 
+def _publication_rank(control, row, goal):
+    # Publication compares the toolpaths actually exported: rank control and finalists
+    # on replay times, since edited/variant G-code has no native slicer time of its own.
+    return objective_rank({**control, "time_s": control["replay_s"]},
+                          {**row, "time_s": row["replay_s"]}, goal)
+
+
 def objective_rank(control, row, goal):
     if reference := _by_object(control):
         pieces = _by_object(row) or {}
@@ -757,10 +667,11 @@ def objective_rank(control, row, goal):
     elif goal == "fast":
         # One shared timing grid (the control's tolerance) for every candidate.
         tol = control.get("tolerance_s") or row.get("tolerance_s") or 1.0
-        snapped = max(tol, math.floor(row["replay_s"] / tol + 0.5) * tol)
+        row_time = row.get("time_s") or row["replay_s"]
+        snapped = max(tol, math.floor(row_time / tol + 0.5) * tol)
         # Mass breaks timing ties only: its share stays inside one tolerance bucket.
         share = min(0.5 * row["grams"] / control["grams"], 0.5) if row.get("grams") and control.get("grams") else 0.0
-        ranked["score"] = control["replay_s"] / (snapped + tol * share)
+        ranked["score"] = (control.get("time_s") or control["replay_s"]) / (snapped + tol * share)
     return ranked
 
 
@@ -1164,12 +1075,10 @@ def run_search(
     if experimental_paths and path_skip is None and not eligible:
         path_skip = "no editable placements on the selected plate"
     experimental_reserve = min(4, budget // 5) if experimental_paths and path_skip is None else 0
-    native_search, speed_probe = None, None
+    speed_probe = None
     _, _, protected = regions.existing_regions(project) if not locked else (None, None, set())
     if global_ok and not locked:
         speed_probe = bridge_speed_probe(baseline, env["speed"], result.tolerance_s)
-        native_search = construction_search.ConstructionSearch(
-            project, plate, baseline, control, env, protected, density_digits=density_digits)
         if speed_probe is not None:
             indices = project.object_indices()
             if any(indices.get(oid) is None or indices[oid] in protected
@@ -1201,7 +1110,7 @@ def run_search(
     if not locked:
         from .construction_search import direction_options
         direction_control = {"feature_motion": baseline.feature_motion, "tolerance_s": result.tolerance_s, "volumes": {}}
-        for recipe in direction_options(project, plate, baseline, direction_control, env, eligible, protected, dense_rasters=not (native_search and native_search.dense)):
+        for recipe in direction_options(project, plate, baseline, direction_control, env, eligible, protected, dense_rasters=True):
             families["infill direction"].append({"object_settings": {oid: {"infill_direction": a} for oid, a in recipe["objects"].items()}}
                                                 if "objects" in recipe else {"settings": recipe})
     stock = baseline.config.get("printer_model") == "Bambu Lab A1 mini" and _first(baseline.config, "nozzle_diameter") == .4 and len(info["filaments"]) == 1
@@ -1217,57 +1126,9 @@ def run_search(
             families["hole clearance"].extend(compensation)
     from .search import A1_MINI_CATALOG, FEATURE_MOTION_KEYS
 
-    proposal_priors = {}
-    object_configs = {oid: {k: Project._setting_text(v) for k, v in
-                           {**baseline.config, **project.settings_snapshot(oid)}.items()}
-                      for oid in eligible}
     uniform_settings = {knob["key"] for knob in A1_MINI_CATALOG
                         if all(project.get_effective(knob["key"], oid) == baseline.config.get(knob["key"])
                                for oid in eligible)}
-
-    def relevance(family, recipe, parent_sha=None):
-        parent_sha = parent_sha or refinement_parents.get((family, key(recipe)))
-        identity = (family, key(recipe), parent_sha)
-        if identity not in proposal_priors:
-            reference = measured_rows.get(parent_sha) if parent_sha else (
-                None if family == "frontier refinement" else control)
-            settings = recipe.get("settings", {})
-            uniform = settings.keys() <= uniform_settings
-            value = None
-            if reference is not None and not recipe.keys() - {"settings", "object_settings"}:
-                pieces = _by_object(reference)
-                ref_simple = not reference["recipe"].keys() - {"settings", "object_settings"}
-
-                def object_edits(changes, oid):
-                    return {c.key: Project._setting_text(c.value) for c in changes if c.object_id in (None, oid)}
-
-                if single and not protected and ref_simple and (parent_sha or recipe.get("object_settings") or not uniform):
-                    oid = selected[0][0]
-                    value = _proposal_prior(
-                        {"settings": object_edits(_recipe_changes(project, plate, recipe), oid)},
-                        dict(reference, recipe={"settings": object_edits(_recipe_changes(project, plate, reference["recipe"]), oid)}),
-                        object_configs[oid])
-                elif pieces and ref_simple and (recipe.get("object_settings") or reference["recipe"].get("object_settings") or not uniform):
-                    values = []
-                    volume = sum(sum(p.get("deposited_volume_mm3", {}).values()) for p in pieces.values())
-                    parent_changes, proposed_changes = (
-                        _recipe_changes(project, plate, r) for r in (reference["recipe"], recipe))
-                    for oid, piece in pieces.items():
-                        edits = object_edits(proposed_changes, oid)
-                        if oid not in object_configs:
-                            continue
-                        evidence = dict(piece, recipe={"settings": object_edits(parent_changes, oid)}, replay_s=reference["replay_s"],
-                                        feature_s=piece.get("deposition_s_by_feature", {}),
-                                        volume_by_feature=piece.get("deposited_volume_mm3", {}),
-                                        plate_volume_mm3=volume)
-                        prior = _proposal_prior({"settings": edits}, evidence, object_configs[oid])
-                        if prior is not None:
-                            values.append(prior)
-                    value = min(.3, sum(values)) if values else None
-                elif not protected and uniform:
-                    value = _proposal_prior(recipe, reference, baseline.config)
-            proposal_priors[identity] = value
-        return proposal_priors[identity]
 
     # Give distinct settings their own exploration, shared across placements.
     for family, recipes in list(families.items()):
@@ -1325,12 +1186,9 @@ def run_search(
                                          checksum=digest(key([measured, offset]).encode())), allow_nan=False)
         return measured, offset
 
-    measured_families, productive_families = Counter(), Counter()
-    family_gains = {}
     measured_rows = {project.sha256: control}
     measured_hashes = {control_sha}
     measured_deposition = {(control.get("deposition_sha256"), control["replay_s"], control["grams"])}
-    refinement_parents = {}
 
     def publication_issue(row, extra=None, *, bridge_regression=False):
         return (_unsupported_flow(row, env, control) or _lost_component_evidence(control, row)
@@ -1343,8 +1201,6 @@ def run_search(
         except ValueError:
             return False
         return True
-
-    productive_parents, parent_motion = set(), {}
 
     support_tuning = {"support_base_pattern_spacing", "support_interface_spacing",
                       "support_interface_top_layers", "support_speed", "support_interface_speed"}
@@ -1360,77 +1216,16 @@ def run_search(
     def record_search_feedback(row):
         if not (sha := row.get("gcode_sha256")):
             return
-        family = row["family"]
-        measured_families[family] += 1
-        parent_sha = (row.get("construction_search") or {}).get("parent_sha256") or row.get("search_parent_sha256")
-        reference = measured_rows.get(parent_sha) if parent_sha else control
         feasible = ("score" in row and row.get("geometry_feasible") and not publication_issue(row, bridge_regression=True)
                     and retains_load_evidence(row))
-        deposition = (row.get("deposition_sha256"), row.get("replay_s"), row.get("grams"))
-        _, productive, gain = _search_feedback(row, reference, feasible,
-                                               measured_hashes, measured_deposition)
-        if gain is not None:
-            family_gains[family] = max(family_gains.get(family, 0), gain)
-        if productive:
-            productive_families[family] += 1
-            productive_parents.add(row["sha256"])
         measured_hashes.add(sha)
         if feasible:
-            measured_deposition.add(deposition)
+            measured_deposition.add((row.get("deposition_sha256"), row.get("replay_s"), row.get("grams")))
             measured_rows[row["sha256"]] = row
-            recipe = row["recipe"]
-            settings = recipe.get("settings", {})
+            settings = row["recipe"].get("settings", {})
             if settings.get("enable_support") == "1" and (support := row.get("support_mm3")) is not None:
-                base = support_base(recipe)
+                base = support_base(row["recipe"])
                 support_seen[base] = support_seen.get(base) or support
-
-
-    def frontier_recipes():
-        if single and not protected:
-            oid = selected[0][0]
-            pinned = project.object_overrides(oid)
-            for parent in parents:
-                sha = parent["sha256"]
-                recipe = parent["recipe"]
-                if sha not in productive_parents or recipe.keys() - {"settings", "object_settings"}:
-                    continue
-                if sha not in parent_motion:
-                    ranked = {}
-                    minimum = max(control["tolerance_s"], parent["tolerance_s"]) / parent["replay_s"]
-                    local = recipe.get("object_settings", {}).get(oid, {})
-                    for _, recipes in base_families:
-                        for variant in recipes:
-                            if variant.keys() == {"settings"}:
-                                settings = variant["settings"]
-                            elif variant.keys() == {"object_settings"} and variant["object_settings"].keys() == {oid}:
-                                settings = variant["object_settings"][oid]
-                            else:
-                                continue
-                            if len(settings) != 1:
-                                continue
-                            name, value = next(iter(settings.items()))
-                            if (name not in FEATURE_MOTION_KEYS
-                                    or (name in pinned and "object_settings" not in variant)):
-                                continue
-                            if name in local:
-                                variant = {"object_settings": {oid: settings}}
-                            if child := combine(recipe, variant, replace=True):
-                                identity = key(child)
-                                if identity in ranked:
-                                    continue
-                                prior = relevance("frontier refinement", child, sha)
-                                if prior is not None and prior > minimum:
-                                    ranked[identity] = (prior, child)
-                    parent_motion[sha] = [child for _, child in sorted(ranked.values(), key=lambda pair: -pair[0])]
-                for child in parent_motion[sha]:
-                    refinement_parents["frontier refinement", key(child)] = sha
-                    yield child
-        for parent in parents:
-            for _, recipes in base_families:
-                for variant in recipes:
-                    if coupled := combine(parent["recipe"], variant, replace=True):
-                        refinement_parents.setdefault(("frontier refinement", key(coupled)), parent["sha256"])
-                        yield coupled
 
     def refine(row):
         if row["recipe"].get("repair") or row["family"] == "bridge speed":
@@ -1447,10 +1242,6 @@ def run_search(
             return
         parents.append(row)
         parents.sort(key=lambda r: -r["score"])
-        families["frontier refinement"] = frontier_recipes
-
-    for family, recipes in base_families:
-        recipes.sort(key=lambda recipe: -(relevance(family, recipe) or 0))
 
     for row in history:
         record_search_feedback(row)
@@ -1520,13 +1311,18 @@ def run_search(
                        for name, recipes in repair_families.items()
                        if name != "hole clearance" or feature.startswith(("opening", "HoleIntrusion"))}
             if chosen := ((not viable and next((it for it in orientation_coverage if key(it[1]) not in tried), None))
-                          or next_trial(options, eligible_trials(), exclude=lambda r: key(r) in tried,
-                                        pending=reservations)):
+                          or _first_untried(options, tried)):
                 return chosen, dict(pose=pose, feature=feature, family=chosen[0], failure_count=count)
         if control_geometry.get("hole_intrusion") and not any(r["family"] == "hole clearance" for r in eligible_trials()):
-            return next_trial({"hole clearance": compensation}, eligible_trials(),
-                              pending=reservations), None
+            return _first_untried({"hole clearance": compensation}, tried), None
         return None, None
+
+    def _first_untried(options, tried):
+        for family, recipes in options.items():
+            pool = recipes() if callable(recipes) else recipes
+            if recipe := next((r for r in pool if key(r) not in tried), None):
+                return family, recipe
+        return None
 
     def choose_proposal(tried):
         if not viable and (recovery := _opening_recovery_trial(
@@ -1536,15 +1332,29 @@ def run_search(
             if parent is not None:
                 extra["construction_search"] = {"parent_sha256": parent["sha256"], "reason": "refinement of a pose that cleared the opening"}
             return {"family": family, "recipe": recipe, **extra}
-        repair, redirect = find_geometry_repair(tried) if not viable else (None, None)
-        if repair is not None:
-            return {"family": repair[0], "recipe": repair[1], "serial": True, "geometry_repair": redirect}
+        found = find_geometry_repair(tried) if not viable else (None, None)
+        if found[0] is not None:
+            (family, recipe), redirect = found
+            return {"family": family, "recipe": recipe, "serial": True, "geometry_repair": redirect}
         if speed_probe is not None and key(speed_probe) not in tried:
             return {"family": probe_family, "recipe": speed_probe}
-        proposals = {proposal["family"]: proposal for proposal in targeted_trials(tried)}
-        if native_search and (proposal := native_search.next(eligible_trials(), tried, key)):
-            family, recipe, note = proposal
-            proposals[family] = {"family": family, "recipe": recipe, "construction_search": note}
+        if targeted := next((p for p in targeted_trials(tried) if key(p["recipe"]) not in tried), None):
+            return targeted
+        measured = [row for row in parents if row["sha256"] in measured_rows]
+        if (pair := measured_gain_pair(measured, control, tried)) and not any(
+                row["family"] == "measured combination" and row.get("search_parent_sha256") == pair[1]["sha256"]
+                for row in chain(history, reservations)):
+            return {"family": "measured combination", "recipe": pair[0],
+                    "search_parent_sha256": pair[1]["sha256"]}
+        # Pose parents cannot use measured_gain_pair; combine them with untried singles directly.
+        for parent in parents:
+            if "pose" not in parent["recipe"]:
+                continue
+            for _, recipes in base_families:
+                for variant in recipes:
+                    if (combined := combine(parent["recipe"], variant, replace=True)) and key(combined) not in tried:
+                        return {"family": "frontier refinement", "recipe": combined,
+                                "search_parent_sha256": parent["sha256"]}
 
         def excluded(recipe):
             if key(recipe) in tried:
@@ -1553,48 +1363,21 @@ def run_search(
             if settings.get("enable_support") == "1" and support_tuning.intersection(settings):
                 if support_seen.get(support_base(recipe)) == 0:
                     return True
-            parent_sha = refinement_parents.get(("frontier refinement", key(recipe)))
-            reference = measured_rows.get(parent_sha) if parent_sha else control
             return (not protected and recipe.keys() == {"settings"}
                     and recipe["settings"].keys() <= uniform_settings
-                    and _absent_motion_feature(recipe, reference, baseline.config))
+                    and _absent_motion_feature(recipe, control, baseline.config))
 
-        refinement_parents.clear()
-        weights = {family: (productive_families[family] + 1) / (count + 1)
-                   for family, count in measured_families.items()}
-
-        def select(options):
-            return next_trial(options, eligible_trials(), exclude=excluded, family_weights=weights,
-                              relevance=relevance, family_gains=family_gains,
-                              pending=reservations)
-
-        measured = [row for row in parents if row["sha256"] in measured_rows]
-        pair = measured_gain_pair(measured, control, tried)
-        if pair and pair[1] is measured[0]:
-            recipe, parent = pair
-            if not any(row["family"] == "measured combination" and row.get("search_parent_sha256") == parent["sha256"]
-                       for row in chain(history, reservations)):
-                return {"family": "measured combination", "recipe": recipe, "search_parent_sha256": parent["sha256"]}
-
-        options = dict(families)
-        options.update((f, [proposal["recipe"]]) for f, proposal in proposals.items())
-        repair, redirect = find_geometry_repair(tried) if viable else (None, None)
-        if repair and redirect:
-            family, recipe = repair
-            options[family] = [recipe, *(r for r in options.get(family, ()) if r != recipe)]
-        if pair:
-            frontier = options.get("frontier refinement", ())
-            refinement_parents["frontier refinement", key(pair[0])] = pair[1]["sha256"]
-            options["frontier refinement"] = lambda: chain((pair[0],), frontier() if callable(frontier) else frontier)
-        chosen = select(options)
-        if chosen:
-            if redirect and chosen == repair:
-                return {"family": chosen[0], "recipe": chosen[1], "serial": True, "geometry_repair": redirect}
-            family, recipe = chosen
-            if family in proposals and recipe == proposals[family]["recipe"]:
-                return proposals[family]
-            parent_sha = refinement_parents.get((family, key(recipe)))
-            return {"family": family, "recipe": recipe, **({"search_parent_sha256": parent_sha} if parent_sha else {})}
+        found = find_geometry_repair(tried)
+        if found[0] is not None:
+            (family, recipe), redirect = found
+            return {"family": family, "recipe": recipe,
+                    **({"serial": True, "geometry_repair": redirect} if redirect else {})}
+        counts = Counter(r["family"] for r in chain(history, reservations))
+        for family in sorted(families, key=lambda f: counts[f]):
+            recipes = families[family]
+            pool = recipes() if callable(recipes) else recipes
+            if recipe := next((r for r in pool if not excluded(r)), None):
+                return {"family": family, "recipe": recipe}
 
     opening_trials = (
         _covered_opening_trials(control_geometry, families, orientation_coverage, baseline.config,
@@ -1866,7 +1649,7 @@ def run_search(
             fresh = assess(verified, row["recipe"], state, a)
         if row is not control and (issue := _unsupported_flow(fresh, env, control)):
             raise ValueError(issue)
-        fresh.update(objective_rank(control, fresh, goal))
+        fresh.update(_publication_rank(control, fresh, goal))
         if row is not control and goal != "yolo" and (issue := _goal_floor_issue(control, fresh, goal)):
             raise ValueError(issue)
         if note := row.get("construction_search"):
@@ -1943,7 +1726,7 @@ def run_search(
                 final_sha = digest(final)
                 child = {**parent, **metrics, "geometry_checks": evidence, "toolpath_strategy": name,
                          "toolpath_parameters": variant.parameters, "variant_sha256": final_sha}
-                child.update(objective_rank(control, child, goal))
+                child.update(_publication_rank(control, child, goal))
                 trial.update(
                     status="replayed", time_s=a.total_s, grams=measured.grams, score=child["score"], gcode_sha256=final_sha,
                     sections=child["sections"], weakest_capacity_ratio=child["weakest_capacity_ratio"],
@@ -2054,7 +1837,7 @@ def run_search(
             tried = failed_finalists | {f["sha256"] for f in fresh_scores}
             fallback = _stock_motion_fallback(
                 (r for r in shortlist_rows if (r["deposition_sha256"], r["support_top_z_distance"]) not in failed_backing),
-                control, printable[0], tried)
+                control, printable[0], tried, goal)
             # An untried distinct finalist keeps its slice unless its family already failed or the fallback outscores it.
             failed_families = {_shortlist_family(r["recipe"]) for r in shortlist_rows
                                if r["sha256"] in failed_finalists}
@@ -2118,7 +1901,7 @@ def run_search(
 
             def evaluate_publication(cand, data, secs, mot, is_edited):
                 cand = dict(cand, motion=mot, variant_sha256=digest(data))
-                cand.update(objective_rank(control, cand, goal))
+                cand.update(_publication_rank(control, cand, goal))
                 b_issue = _bridge_start_regression(control, cand) if is_edited else None
                 return cand, b_issue, consider(cand, data, a, verified, state, verified, secs,
                                                edited=is_edited, bridge_issue=b_issue)
@@ -2220,8 +2003,8 @@ def run_search(
     )
     rt = (run_stats.get() or {}).get("runtime", {})
     report = dict(
-        goal=args.goal, construction_search="adaptive" if native_search else None,
-        construction_restrictions=native_search.restrictions if native_search else [], experimental=True,
+        goal=args.goal,
+        experimental=True,
         stage_seconds={k: v for k, v in rt.items() if k.endswith("_s")},
         evaluation_cache_hits=rt.get("evaluation_cache_hits", 0), quality_cache_hits=rt.get("geometry_hits", 0),
         distinct_candidate_evaluations=len(evaluated),
