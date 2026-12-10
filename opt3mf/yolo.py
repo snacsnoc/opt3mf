@@ -27,7 +27,7 @@ from xml.etree import ElementTree as ET
 
 from . import (
     construction_repair, construction_search, deposition, export, geometry, inner_walls,
-    path_strategies, project_input, project_rotation, quality, regions, reinforcement,
+    path_strategies, project_input, project_rotation, quality, regions,
     sliced_package, slicer,
 )
 from .gcode import EXTRUDE, RETRACT, TRAVEL, UNRETRACT, WIPE, MachineLimitError, WallTrace, _first, _tool_setting, analyze, deposition_digest, envelope
@@ -234,7 +234,7 @@ def seeds(control, env, rotations, can_change_global, *, protected_regions=False
 
 def combine(a, b, *, replace=False):
     a_set, b_set = a.get("settings", {}), b.get("settings", {})
-    if (not replace and (any(k in a and k in b and a[k] != b[k] for k in ("pose", "region", "allocation", "repair"))
+    if (not replace and (any(k in a and k in b and a[k] != b[k] for k in ("pose", "region", "repair"))
                          or any(a_set[k] != b_set[k] for k in a_set.keys() & b_set.keys()))
             or ("repair" in a and "repair" in b and a["repair"] != b["repair"])):
         return None
@@ -540,8 +540,6 @@ def apply_recipe(project, plate, recipe, rotations, sections, surface_error, *, 
     if repair := recipe.get("repair"):
         from .construction_repair import apply
         state = apply(state, plate, repair)
-    if field := recipe.get("allocation"):
-        state = reinforcement.add_modifiers(state, plate, field, rotations[recipe["pose"]][1] if "pose" in recipe else IDENTITY)
     return state
 
 
@@ -1022,12 +1020,6 @@ def _search_measurement(result, recipe, state, context, cache):
                     early_geometry_rejection=str(exc), geometry_failure_type=type(exc).__name__, geometry_failure=getattr(exc, "feature", None))
     measured = _measure_deposition(result, recipe, state, analysis, fingerprint, context, cache)
     measured.update(geometry_feasible=True, geometry_checks=evidence)
-    if len(recipe) == 1 and (alloc := recipe.get("allocation")) and "cold" in alloc["densities"]:
-        if cache["baseline"] is None:
-            cache["baseline"] = analyze(context["baseline_path"])
-        if None not in cache["offsets"]:
-            cache["offsets"][None] = placement_offset(cache["project"], context["plate"], cache["baseline"])
-        measured["redistribution"] = reinforcement.redistribution(cache["baseline"], analysis, alloc, cache["offsets"][None])
     return measured
 
 
@@ -1127,7 +1119,7 @@ def run_search(
     worker_context = dict(path=project.path, project=project.data,
                           input_sha=input_sha, plate=plate, cases=cases, single=single, env=env,
                           rotations=rotations, mesh=selected_mesh, components=components,
-                          baseline_path=result.gcode_path, baseline_openings=baseline_openings)
+                          baseline_openings=baseline_openings)
     local_cache = dict(project=project, baseline=baseline, offsets=pose_offsets, sections={}, model_ids=model_ids,
                        mesh={}, geometry={}, openings=baseline_openings, piece_compare=piece_compare, piece_error=piece_error)
 
@@ -1212,42 +1204,10 @@ def run_search(
         for recipe in direction_options(project, plate, baseline, direction_control, env, eligible, protected, dense_rasters=not (native_search and native_search.dense)):
             families["infill direction"].append({"object_settings": {oid: {"infill_direction": a} for oid, a in recipe["objects"].items()}}
                                                 if "objects" in recipe else {"settings": recipe})
-    field, stress_voxels, donor_volumes, field_failure, mesh = None, [], {}, None, None
-    def available_donor(center, half):
-        region = tuple(center), half
-        if region not in donor_volumes:
-            donor_volumes[region] = reinforcement.local_volume(baseline, center, half, pose_offsets[None])
-        return donor_volumes[region]
     stock = baseline.config.get("printer_model") == "Bambu Lab A1 mini" and _first(baseline.config, "nozzle_diameter") == .4 and len(info["filaments"]) == 1
-    if stock and single and not locked:
-        mesh = selected_mesh
-        try:
-            stress_cases = cases
-            if origin == "assumed":
-                axes = {c.get("component"): c["axis"] for c in cases if c["kind"] == "tension"}
-                stress_cases = [c for c in cases if c["kind"] != "bending" or c["axis"] == axes[c.get("component")]]
-            field = reinforcement.targets(mesh, stress_cases)
-            stress_voxels = field.pop("voxels")
-        except ERRORS as exc:
-            field_failure = str(exc)
-        if field:
-            owner = next(iter(eligible))
-            density = float(str(project.get_effective("sparse_infill_density", owner) or baseline.config.get("sparse_infill_density", "15")).strip("%"))
-            walls = int(float(project.get_effective("wall_loops", owner) or _first(baseline.config, "wall_loops")))
-            for gain, donor, local_walls in ((12, True, False), (12, True, True), (24, True, False), (24, False, False), (12, False, True)):
-                if local_walls and walls < 1:
-                    continue
-                densities = {"hot": round(min(100, density + gain), density_digits or None)}
-                if donor:
-                    densities["cold"] = round(max(0, density - gain), density_digits or None)
-                allocation = {**field, "densities": densities,
-                              **({"wall_loops": {"hot": walls + 1, **({"cold": max(1, walls - 1)} if donor else {})}} if local_walls else {})}
-                if donor and (measured_donor := reinforcement.alternate_donor(allocation, stress_voxels, set(), available_donor)):
-                    families["spatial reinforcement"].append(measured_donor)
-                families["spatial reinforcement"].append({"allocation": allocation})
-        if global_ok and (baseline.extrusion_volume("Bridge") or baseline.extrusion_volume("Support")):
-            families["support comparison"].extend([{"settings": {"enable_support": "1", "support_type": "normal(auto)"}},
-                                                   {"settings": {"enable_support": "0", "wall_generator": "classic", "is_infill_first": "1"}}])
+    if stock and single and not locked and global_ok and (baseline.extrusion_volume("Bridge") or baseline.extrusion_volume("Support")):
+        families["support comparison"].extend([{"settings": {"enable_support": "1", "support_type": "normal(auto)"}},
+                                               {"settings": {"enable_support": "0", "wall_generator": "classic", "is_infill_first": "1"}}])
     compensation = []
     if eligible and not locked:
         limit, nominal = min(_first(baseline.config, "nozzle_diameter") / 4, args.surface_error_mm or .1), _first(baseline.config, "xy_hole_compensation")
@@ -1364,8 +1324,6 @@ def run_search(
             write_json_cache(cache, dict(identity=identity, measurement=measured, offset=offset,
                                          checksum=digest(key([measured, offset]).encode())), allow_nan=False)
         return measured, offset
-
-    part_volume = sum(control["volume_by_feature"].values())
 
     measured_families, productive_families = Counter(), Counter()
     family_gains = {}
@@ -1485,18 +1443,6 @@ def run_search(
                     densities.pop(), control["volume_by_feature"].get("Sparse infill", 0),
                     row["volume_by_feature"].get("Sparse infill", 0), digits=density_digits)):
                 families["raster volume correction"] = [{"settings": {**row["recipe"]["settings"], "sparse_infill_density": corrected}}]
-        if "allocation" in row["recipe"] and len(row["recipe"]) == 1:
-            spent, alloc = sum(row["volume_by_feature"].values()) / part_volume, row["recipe"]["allocation"]
-            row["mass_control"] = {"part_volume_ratio": spent, "matched_within_1pct": abs(spent - 1) <= 0.01, "reference_sha256": project.sha256}
-            if "cold" in alloc["densities"] and (local := row.get("redistribution")) and not local["matched"]:
-                tried_donors = {tuple(r["recipe"]["allocation"]["cold"]) for r in parents
-                                if "cold" in r["recipe"].get("allocation", {}).get("densities", {})}
-                if (alt := reinforcement.alternate_donor(alloc, stress_voxels, tried_donors, available_donor)) is not None and alt not in families["redistribution refinement"]:
-                    families["redistribution refinement"].append(alt)
-            if (adjusted := reinforcement.match_mass(
-                    alloc, spent, density, _first(baseline.config, "nozzle_diameter"), parents, digits=density_digits)) is not None:
-                if (replacement := {"allocation": adjusted}) not in families["mass-matched refinement"]:
-                    families["mass-matched refinement"].append(replacement)
         if publication_issue(row, bridge_regression=True):
             return
         parents.append(row)
@@ -1937,34 +1883,14 @@ def run_search(
         issue = check_backing(a, measured) if row is not control else None
         return verified, a, trace, measured, issue
 
-    regional_strategies = (*path_strategies.REGIONAL_STRATEGIES, path_strategies.HOLE_INFILL)
+    regional_strategies = (path_strategies.HOLE_INFILL,)
     custom_trials = [dict(strategy=name, status="skipped", reason=path_skip)
                      for name in regional_strategies if path_skip]
 
     def variant_proposals(state, parent, base, paths, groups):
-        pose = parent["recipe"].get("pose")
-        rotation = rotations[pose][1] if pose is not None else IDENTITY
-
-        def stress(oid, mesh, offset, local_groups):
-            if single and field:
-                return field, stress_voxels, rotation, pose_offsets[pose]
-            piece = (_by_object(parent) or {}).get(oid, {})
-            load_cases = cases if single else piece.get("load_cases")
-            transform_offset = pose_offsets[pose] if single else (*offset, 0)
-            reason = "no attributable load cases" if not load_cases else "no writable sparse infill"
-            if load_cases and any(g[0].feature == "Sparse infill" for g in local_groups):
-                try:
-                    local_field = reinforcement.targets(selected_mesh if single else mesh, load_cases)
-                    return local_field, local_field.pop("voxels"), rotation, transform_offset
-                except (*ERRORS, ImportError) as exc:
-                    reason = str(exc) or type(exc).__name__
-            custom_trials.append(dict(strategy="stress-based toolpaths", object_id=oid, status="skipped",
-                                      parent_sha256=state.sha256, reason=reason))
-            print(f"  Skipping stress-based toolpaths on object {oid}: {reason}.", flush=True)
-            return None, [], rotation, transform_offset
-
         try:
-            yield from path_strategies.placement_proposals(state, plate, base, paths, groups, path_env, stress, hole_infill=True)
+            yield from path_strategies.placement_proposals(state, plate, base, paths, groups, path_env,
+                                                           hole_infill=True)
         except ValueError as exc:
             custom_trials.extend(dict(strategy=name, status="skipped", parent_sha256=state.sha256,
                                       reason=f"placement attribution unavailable: {exc}")
@@ -2329,9 +2255,7 @@ def run_search(
         geometry_deferred_trials=sum(r.get("reason", "").startswith("deferred timing-only") for r in history),
         fastest_viable_alternatives=fastest_viable, custom_parent_quota=1,
         custom_evaluations=sum(1 for t in custom_trials if "parameters" in t), custom_evaluation_budget=experimental_reserve,
-        reinforcement_field=field or {"unavailable": field_failure},
         trials=history, publication_failures=failures, sliced_package=accepted or {"status": "skipped"},
-        experimental_limits=["voxel stress fields are uncalibrated; dimensional accuracy and print yield require physical measurements"],
     )
     report["toolpath_variants"] = custom_trials
     report["native_slicing"] = {"stock": result.native_diagnostics, "winner": verified.native_diagnostics}
