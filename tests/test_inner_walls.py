@@ -119,13 +119,13 @@ class InnerWalls(unittest.TestCase):
 
             def replay(module):
                 wall, paths = module.WallTrace(), []
-                res = module.analyze(path, wall_trace=wall, path_trace=paths, track_deposition=True, measure_roads=True)
+                res = module.analyze(path, wall_trace=wall, path_trace=paths, measure_roads=True)
                 return vars(res), vars(wall), paths
 
             self.assertEqual(replay(reference), replay(gcode))
 
 
-    def test_walls_run_trials_quality_and_revisits(self):
+    def test_walls_run_trials_quality(self):
         quality = {"air": {"area_mm2": 0, "bridges_mm": 0}}
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)
@@ -136,16 +136,16 @@ class InnerWalls(unittest.TestCase):
             ratings = [{"index": n, "worst": n, "floor_terms": {"walls": n}} for n in (98, 90)]
             with patch.object(walls, "measure", return_value=quality), \
                  patch.object(walls, "score", side_effect=ratings):
-                final, _, trial, edits, _ = walls.run(SimpleNamespace(gcode_path=path), work, 60, [],
-                                                      quality, "strong", {}, False, record)
+                final, _, trial, edits = walls.run(SimpleNamespace(gcode_path=path), work, 60, [],
+                                                      quality, "balanced", {}, False, record)
             self.assertEqual(trial["increase_pct"], 10)
             self.assertEqual(record["trials"][2]["duplicate_of_pct"], 25)
-            self.assertIn("below strong floor", record["trials"][1]["reason"])
+            self.assertIn("below balanced floor", record["trials"][1]["reason"])
             walls.verify_moves(GCODE.splitlines(), final, edits)
 
             record = {}
             selected_replay = []
-            final, _, selected, edits, finish_revisits = walls.run(
+            final, _, selected, edits = walls.run(
                 SimpleNamespace(gcode_path=path), work, 300, [], {}, "yolo", {}, False, record,
                 selected_replay=selected_replay)
             self.assertTrue(edits and b"M73 P0 R1" not in final)
@@ -161,13 +161,11 @@ class InnerWalls(unittest.TestCase):
             self.assertEqual(selected_replay[0].total_s, checked.total_s)
             self.assertEqual(walls.deposition_digest(selected_replay[0]), walls.deposition_digest(checked))
             self.assertNotIn("short_revisits", selected)
-            finish_revisits()
-            self.assertIn("short_revisits", selected)
 
 
     def test_verify_published_package_uses_companion_and_checks_gcode(self):
         project = Project(MULTIPLATE)
-        verified = SliceResult(2, project.sha256, "test", 0, 100, 100, 3.0)
+        verified = SliceResult(2, project.sha256, "test", 0, 100, 3.0)
         source = SimpleNamespace(config={"printer_model": "test", "nozzle_diameter": "0.4",
                                          "nozzle_volume_type": "standard"}, header={"filament_mm_each": []})
         with tempfile.TemporaryDirectory() as tmp:

@@ -8,13 +8,12 @@ from .gcode import _tool_setting
 from .quality import _point_segment
 
 
-PROJECTED_SURFACE = "projected top surface"
-REGIONAL_STRATEGIES = ("principal-direction infill", "stress-graded infill", "stress-directed roads", PROJECTED_SURFACE)
+REGIONAL_STRATEGIES = ("principal-direction infill", "stress-graded infill", "stress-directed roads")
 
 
 def experimental_proposals(groups, space, field, stress_voxels, transform):
     base = space.source
-    principal, graded, directed, projected = REGIONAL_STRATEGIES
+    principal, graded, directed = REGIONAL_STRATEGIES
 
     @cache
     def sampler():
@@ -25,7 +24,6 @@ def experimental_proposals(groups, space, field, stress_voxels, transform):
         yield principal, lambda: principal_chords(groups, field, sampler(), transform, base.config)
         yield graded, lambda: graded_infill(groups, field, sampler(), base.config)
         yield directed, lambda: stress_paths(groups, field, transform, base.config)
-    yield projected, lambda: projected_surface(groups, space)
 
 
 def placement_proposals(state, plate, base, paths, groups, env, stress, *, hole_infill=False):
@@ -306,61 +304,8 @@ def graded_infill(groups, field, nearest, config):
                         redistributed_mm3=sum(t["moved_mm3"] for _, t in selected)))
 
 
-def projected_surface(groups, space):
-    from .fea import _ray_z_hit
-
-    if not all(math.isfinite(space.env.get(k) or 0) and (space.env.get(k) or 0) > 0
-               for k in ("head_radius_mm", "carriage_height_mm")):
-        raise ValueError("stock printhead clearance dimensions unavailable")
-    dx, dy = space.offset
-    for g in groups:
-        if g[0].feature != "Top surface":
-            continue
-        strokes, surface_heights = [], []
-        start = last = g[0].start[:3]
-        for point, m in [(start, g[0]), *((m.end[:3], m) for m in g)]:
-            x, y, z = point
-            surfaces = []
-            for _, tri in space.faces[math.floor((x + dx) / 4), math.floor((y + dy) / 4)]:
-                hit = _ray_z_hit(*tri, x + dx, y + dy)
-                if hit is not None:
-                    u, v, w = tri
-                    ux, uy, uz = (b - a for a, b in zip(u, v))
-                    vx, vy, vz = (b - a for a, b in zip(u, w))
-                    nz = ux * vy - uy * vx
-                    if abs(nz) > 1e-10:
-                        surfaces.append((hit, math.hypot(uy * vz - uz * vy, uz * vx - ux * vz) / abs(nz)))
-            if not surfaces:
-                break
-            hit, slope = max(surfaces)
-            surface = hit - slope * max(m.width, space.nozzle) / 2 - 1e-5
-            if abs(surface - z) > m.height or slope > 0.25:
-                break
-            end = (x, y, surface)
-            surface_heights.append(surface)
-            if point is start:
-                if abs(surface - z) > 1e-6:
-                    strokes.append(Stroke(end, 0, 8, m.height))
-            else:
-                factor = math.dist(last, end) / math.dist(m.start[:3], m.end[:3])
-                strokes.append(Stroke(end, (m.end[3] - m.start[3]) * factor, m.feed, m.height))
-            last = end
-        else:
-            relief = max(surface_heights) - min(surface_heights)
-            if relief <= 0.015:
-                continue
-            if last != g[-1].end[:3]:
-                strokes.append(Stroke(g[-1].end[:3], 0, 8, g[-1].height))
-            ratio = sum(m.end[3] - m.start[3] for m in g) / sum(s.filament for s in strokes)
-            matched = tuple(Stroke(s.xyz, s.filament * ratio, s.speed, s.height) for s in strokes)
-            return Variant(PROJECTED_SURFACE, (Region(g, matched),),
-                           dict(relief_mm=relief, projection="upper mesh intersection", head="stock conservative lower plane"))
-    raise ValueError("no accessible shallow top raster with measurable mesh relief")
-
-
 def rewrite_envelope(state, plate, config, filaments):
     from .gcode import envelope
-    from .routing import resolve_machine_preset
     from .sliced_package import _plate
 
     if _plate(state._root(), "plater_id", plate).find("metadata[@key='locked'][@value='true']") is not None:
@@ -370,4 +315,33 @@ def rewrite_envelope(state, plate, config, filaments):
     if filaments != 1 or len(str(config.get("nozzle_diameter", "")).split(",")) != 1:
         raise ValueError("requires one resolved nozzle and filament")
     machine, _, _ = resolve_machine_preset(state.info()["printer"], config)
-    return envelope(config, machine, 0)
+    return envelope(config, machine)
+
+
+def resolve_machine_preset(printer, config):
+    from pathlib import Path
+
+    from .gcode import _first
+    from .project import find_bambu_profiles, flatten_preset
+
+    profiles, model, nozzle = find_bambu_profiles(), config.get("printer_model"), _first(config, "nozzle_diameter")
+    if (not profiles or not isinstance(printer, str) or Path(printer).name != printer
+            or not isinstance(model, str) or not model or Path(model).name != model
+            or not 0 < nozzle < math.inf):
+        raise ValueError("installed machine preset requires a known printer and nozzle")
+    exact = (profiles / "machine" / f"{printer}.json").is_file()
+    name, kind = (printer, "installed") if exact else (f"{model} {nozzle:g} nozzle", "stock")
+    machine = flatten_preset(profiles, "machine", name)
+    if machine.get("printer_model") != model or _first(machine, "nozzle_diameter") != nozzle:
+        raise ValueError(f"{kind} preset does not match the sliced printer and nozzle")
+    keys = (
+        *(f"machine_max_speed_{axis}" for axis in "xyze"),
+        *(f"machine_max_acceleration_{axis}" for axis in ("x", "y", "extruding")),
+        "extruder_clearance_max_radius", "extruder_clearance_height_to_rod",
+    )
+    for key in keys:
+        preset, embedded = _first(machine, key), _first(config, key)
+        if not all(0 < value < math.inf for value in (preset, embedded)):
+            raise ValueError(f"machine envelope requires valid {kind} and sliced {key}")
+        machine[key] = max(preset, embedded) if key == "extruder_clearance_max_radius" else min(preset, embedded)
+    return machine, name, kind

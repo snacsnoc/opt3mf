@@ -40,11 +40,6 @@ class VoxelGrid:
                 n += 1
         self.n_nodes = n
 
-    def voxel(self, ix: int, iy: int, iz: int) -> int:
-        if 0 <= ix < self.nx and 0 <= iy < self.ny and 0 <= iz < self.nz:
-            return self.solid[ix + self.nx * (iy + self.ny * iz)]
-        return 0
-
     def node(self, ix: int, iy: int, iz: int) -> int:
         if 0 <= ix <= self.nx and 0 <= iy <= self.ny and 0 <= iz <= self.nz:
             return self.node_index[ix + (self.nx + 1) * (iy + (self.ny + 1) * iz)]
@@ -162,19 +157,13 @@ def _unit_stiffness(nu: float) -> tuple[tuple[float, ...], ...]:
     return tuple(map(tuple, K))
 
 
-def _cg_solve(f: list[float], rows, edofs: list[tuple[int, ...]], scale,
+def _cg_solve(f: list[float], rows, edofs: list[tuple[int, ...]], factor: float,
               fixed: list[bool], tol: float, maxit: int) -> tuple[list[float], int, bool, float]:
-    """Matrix-free Jacobi-preconditioned conjugate gradient solver.
-
-    ``scale`` is either one factor shared by every element or a per-element
-    sequence aligned with ``edofs``, used to give each element the stiffness
-    implied by the material actually deposited in its voxel.
-    """
+    """Matrix-free Jacobi-preconditioned conjugate gradient solver."""
     ndof = len(f)
-    scales = [float(scale)] * len(edofs) if isinstance(scale, (int, float)) else list(scale)
+    factor = float(factor)
     diag = [0.0] * ndof
-    for e, e_dofs in enumerate(edofs):
-        factor = scales[e]
+    for e_dofs in edofs:
         for a, dof in enumerate(e_dofs):
             if not fixed[dof]:
                 diag[dof] += rows[a][a] * factor
@@ -190,8 +179,7 @@ def _cg_solve(f: list[float], rows, edofs: list[tuple[int, ...]], scale,
 
     for it in range(maxit):
         Ap = [0.0] * ndof
-        for e, e_dofs in enumerate(edofs):
-            factor = scales[e]
+        for e_dofs in edofs:
             ue = [0.0 if fixed[d] else p[d] for d in e_dofs]
             for a, dof in enumerate(e_dofs):
                 if not fixed[dof]:
@@ -217,12 +205,8 @@ def _cg_solve(f: list[float], rows, edofs: list[tuple[int, ...]], scale,
     return u, maxit, False, sum(map(mul, r, r)) ** 0.5 / f_norm
 
 
-def solve(grid: VoxelGrid, props: dict, tol: float = 1e-6, maxit: int = 2000, *,
-          section_case, element_scale=None) -> dict:
-    """Solve linear elasticity for a load case.
-
-    ``element_scale`` multiplies Young's modulus per voxel to model partial fill.
-    """
+def solve(grid: VoxelGrid, props: dict, tol: float = 1e-6, maxit: int = 2000, *, section_case) -> dict:
+    """Solve linear elasticity for a load case."""
     nx, ny, nz = grid.nx, grid.ny, grid.nz
     nxy, h = nx * ny, grid.voxel_mm
     E, nu = props["E"], props["nu"]
@@ -267,12 +251,8 @@ def solve(grid: VoxelGrid, props: dict, tol: float = 1e-6, maxit: int = 2000, *,
     main = attached[0] if attached else (components[0] if components else [])
     n_islands = len(components) - bool(main)
     if n_islands:
-        return {
-            "unavailable_reason": "load case would exclude disconnected voxel components",
-            "n_nodes": 0, "n_islands": n_islands,
-            "excluded_volume_mm3": (len(elements) - len(main)) * h ** 3,
-            "converged": False, "max_disp": None, "max_stress": None, "compliance": None,
-        }
+        return {"unavailable_reason": "load case would exclude disconnected voxel components",
+                "n_islands": n_islands}
 
     valid = [
         (v, nodes) for v in main
@@ -292,8 +272,6 @@ def solve(grid: VoxelGrid, props: dict, tol: float = 1e-6, maxit: int = 2000, *,
         if n in fixed_nodes:
             fixed[c * 3:c * 3 + 3] = (True, True, True)
     scale = E * h
-    if element_scale is not None:
-        scale = [E * h * element_scale[v] for v, _ in valid]
 
     f = [0.0] * ndof
     end = section_case["fixture_planes_mm"][1]
@@ -301,8 +279,7 @@ def solve(grid: VoxelGrid, props: dict, tol: float = 1e-6, maxit: int = 2000, *,
                 default=math.inf)
     loaded = [n for n in node_map if node_points[n][axis] == plane and n not in fixed_nodes]
     if not loaded:
-        return {"unavailable_reason": "far fixture does not reach connected voxel component",
-                    "compliance": None}
+        return {"unavailable_reason": "far fixture does not reach connected voxel component"}
     centroid = [sum(node_points[n][k] for n in loaded) / len(loaded) for k in range(3)]
     inv_n, kind = 1.0 / len(loaded), section_case["kind"]
     u_ax, v_ax = (axis + 1) % 3, (axis + 2) % 3
@@ -315,107 +292,22 @@ def solve(grid: VoxelGrid, props: dict, tol: float = 1e-6, maxit: int = 2000, *,
         else:
             f[base + load_d] += inv_n
 
-    u, iters, converged, residual = _cg_solve(f, _unit_stiffness(nu), edofs, scale, fixed, tol, maxit)
-    max_disp = max((abs(u[i]) for i in range(ndof) if not fixed[i]), default=0.0)
-    compliance = sum(fi * ui for fi, ui in zip(f, u))
+    u, _, converged, _ = _cg_solve(f, _unit_stiffness(nu), edofs, scale, fixed, tol, maxit)
 
     D = [[E * c for c in row] for row in _d_matrix(nu)]
     B = _b_at(0.0, 0.0, 0.0)
-    max_stress = 0.0
     stress_field = []
     for (v, _), e_dofs in zip(valid, edofs):
         ue = [0.0 if fixed[d] else u[d] for d in e_dofs]
         eps = [sum(map(_MUL, row, ue)) / h for row in B]
         sig = [sum(map(_MUL, row, eps)) for row in D]
-        if element_scale is not None:
-            sig = [s * element_scale[v] for s in sig]
         sx, sy, sz, txy, tyz, tzx = sig
         svm = math.sqrt(0.5 * ((sx - sy) ** 2 + (sy - sz) ** 2 + (sz - sx) ** 2)
                         + 3.0 * (txy * txy + tyz * tyz + tzx * tzx))
         center = [o + h * (k + 0.5) for o, k in zip(grid.origin, (v % nx, (v // nx) % ny, v // nxy))]
         if fixed_plane < center[axis] < end:
             stress_field.append((center, svm, sig))
-        max_stress = max(max_stress, svm)
 
     reason = grid.unavailable_reason or ("no occupied elements" if not ne else "solver did not converge" if not converged else None)
-    return {
-        **({"field": stress_field} if not reason else {}),
-        "unavailable_reason": reason,
-        "voxel_mm": round(grid.voxel_mm, 3), "grid": (nx, ny, nz),
-        "n_elements": ne, "n_nodes": len(node_map), "n_islands": n_islands, "n_dof": ndof,
-        "iters": iters, "converged": converged, "residual": round(residual, 6),
-        "max_disp": None if reason else round(max_disp, 6),
-        "max_stress": None if reason else round(max_stress, 6),
-        "compliance": None if reason else compliance,
-    }
-
-
-def _clip_halfplane(poly, nx, ny, d):
-    """Clip a convex polygon by the half-plane nx*x + ny*y <= d."""
-    out = []
-    for a, b in zip(poly, poly[1:] + poly[:1]):
-        da, db = nx * a[0] + ny * a[1] - d, nx * b[0] + ny * b[1] - d
-        if da <= 0:
-            out.append(a)
-        if (da < 0 < db) or (db < 0 < da):
-            t = da / (da - db)
-            out.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
-    return out
-
-
-def _polygon_area(poly):
-    return abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(poly, poly[1:] + poly[:1]))) / 2
-
-
-def deposition_density(grid, roads):
-    """Deposited volume fraction per voxel.
-
-    ``roads`` are ``(x, y, u, v, low_z, high_z, width, volume)`` tuples in the
-    grid frame. Split each road's volume across the voxels it overlaps.
-    """
-    nx, ny, nz = grid.nx, grid.ny, grid.nz
-    h = grid.voxel_mm
-    ox, oy, oz = grid.origin
-    filled = array("d", [0.0]) * (nx * ny * nz)
-    for x, y, u, v, low_z, high_z, width, amount in roads:
-        length = math.hypot(u - x, v - y)
-        depth = high_z - low_z
-        if length <= 0 or width <= 0 or depth <= 0 or amount <= 0:
-            continue
-        left, right = min(x, u) - width / 2, max(x, u) + width / 2
-        front, back = min(y, v) - width / 2, max(y, v) + width / 2
-        bottom, top = max(low_z, oz), min(high_z, oz + nz * h)
-        if top <= bottom:
-            continue
-        ux, uy = (u - x) / length, (v - y) / length
-        nx_, ny_ = -uy, ux
-        straight = ux == 0 or uy == 0
-        if ux == 0:
-            front, back = sorted((y, v))
-        elif uy == 0:
-            left, right = sorted((x, u))
-        for iz in range(max(0, math.floor((bottom - oz) / h)), min(nz - 1, math.floor((top - oz) / h)) + 1):
-            vz0, vz1 = oz + iz * h, oz + (iz + 1) * h
-            share_z = (min(top, vz1) - max(bottom, vz0)) / depth
-            if share_z <= 0:
-                continue
-            for iy in range(max(0, math.floor((front - oy) / h)), min(ny - 1, math.floor((back - oy) / h)) + 1):
-                vy0, vy1 = oy + iy * h, oy + (iy + 1) * h
-                for ix in range(max(0, math.floor((left - ox) / h)), min(nx - 1, math.floor((right - ox) / h)) + 1):
-                    vx0, vx1 = ox + ix * h, ox + (ix + 1) * h
-                    if straight:
-                        area = ((min(right, vx1) - max(left, vx0))
-                                * (min(back, vy1) - max(front, vy0)))
-                    else:
-                        poly = [(vx0, vy0), (vx1, vy0), (vx1, vy1), (vx0, vy1)]
-                        for nxx, nyy, d in ((nx_, ny_, nx_ * x + ny_ * y + width / 2),
-                                            (-nx_, -ny_, -nx_ * x - ny_ * y + width / 2),
-                                            (ux, uy, ux * u + uy * v),
-                                            (-ux, -uy, -ux * x - uy * y)):
-                            poly = _clip_halfplane(poly, nxx, nyy, d)
-                            if not poly:
-                                break
-                        area = _polygon_area(poly) if poly else 0.0
-                    if area > 0:
-                        filled[ix + nx * (iy + ny * iz)] += amount * area / (length * width) * share_z
-    return [min(1.0, value / h ** 3) for value in filled]
+    return {**({"field": stress_field} if not reason else {}),
+            "unavailable_reason": reason, "n_islands": n_islands}

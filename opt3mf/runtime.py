@@ -107,17 +107,6 @@ def placement_offset(state, plate, analysis, *, oid=None, rotation=None, mesh=No
     return tuple(d + a - b for d, a, b in zip(offset, original, moved[0][0][0]))
 
 
-def replay_with_paths(path, *, analyze=None, **kwargs):
-    from . import gcode as motion
-
-    trace, paths, native_uncertainty = motion.WallTrace(), [], set()
-    traced = (analyze or motion.analyze)(
-        path, track_deposition=True, wall_trace=trace, path_trace=paths,
-        native_uncertainty=native_uncertainty, **kwargs,
-    )
-    native = copy(traced)
-    native.uncertain_extrusion_features = native_uncertainty
-    return native, trace, traced, paths
 
 
 def key(value):

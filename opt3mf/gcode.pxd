@@ -39,7 +39,6 @@ cpdef double bead_width(double volume, double xy_length, double dz, double heigh
 @cython.locals(length=double, height=double, volume=double, dz=double, free=bint)
 cpdef double extrusion_width(a, Py_ssize_t i) except *
 
-cdef inline double _f32(double x) except *
 @cython.locals(k=Py_ssize_t, ang=double, qx=double, qy=double)
 cdef void _append_arc(res, Py_ssize_t nseg, double px, double py, double ex, double ey,
                       double sz, double dz, double cx, double cy, double a0, double turn,

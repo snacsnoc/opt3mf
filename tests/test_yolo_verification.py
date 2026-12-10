@@ -143,11 +143,8 @@ class TestYoloVerification(unittest.TestCase):
             self.assertEqual(cut, [0.0])
             self.assertLess(rank(dict(sections=baseline, replay_s=100), dict(sections=cut, replay_s=50))["score"], 1)
 
-        compliance = []
-        single = section_proxies(roads([(0, 0, 40, 0)]), cases, bending_compliance=compliance)
+        single = section_proxies(roads([(0, 0, 40, 0)]), cases)
         self.assertGreater(single[1], 0)
-        self.assertIsNone(compliance[0])
-        self.assertAlmostEqual(compliance[1], 30 ** 3 / (3 * single[1] * 0.25), places=4)
         wide = section_proxies(roads([(0, 0, 40, 0)], width=1), cases)
         self.assertAlmostEqual(wide[1] / single[1], 4, places=4)
         intact = [(0, y, 40, y) for y in (0, 0.42, 0.84, 1.26)]
@@ -229,7 +226,7 @@ class TestYoloVerification(unittest.TestCase):
             with self.subTest(jobs=jobs), TemporaryDirectory() as directory:
                 root = Path(directory)
                 output = root / "out.3mf"
-                with isolated_cache(root, "cache/slices"), patch.object(yolo.calibration, "load_all", return_value=[]):
+                with isolated_cache(root, "cache/slices"):
                     self.assertEqual(cli.main(["optimize", str(source), "--yolo", "--budget", "6",
                                                "--jobs", jobs, "-o", str(output)]), 0)
                     package = output.with_suffix(".gcode.3mf")

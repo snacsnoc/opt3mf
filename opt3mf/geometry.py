@@ -150,12 +150,6 @@ def compute_footprint(triangles: list[Triangle]) -> tuple[float, float, float, f
     return min(xs), max(xs), min(ys), max(ys)
 
 
-def compute_slenderness(triangles: list[Triangle]) -> float:
-    """Return the height-to-footprint ratio H/sqrt(A)."""
-    x0, x1, y0, y1 = compute_footprint(triangles)
-    zs = [v[2] for t in triangles for v in t]
-    area = (x1 - x0) * (y1 - y0)
-    return (max(zs) - min(zs)) / math.sqrt(area) if area > 0 else float("inf")
 
 
 def _edge_components(triangles: list[Triangle], digits: int = 4) -> list[list[Triangle]]:
@@ -175,11 +169,6 @@ def _edge_components(triangles: list[Triangle], digits: int = 4) -> list[list[Tr
     return list(groups.values())
 
 
-def support_risk(triangles: list[Triangle], bed_tolerance: float = 0.05) -> bool:
-    """Check for elevated downward faces or mesh components clear of the bed."""
-    if not triangles or any(max(v[2] for v in t) > bed_tolerance and _triangle_area_nz(*t)[1] < -0.5 for t in triangles):
-        return True
-    return any(min(v[2] for t in comp for v in t) > bed_tolerance for comp in _edge_components(triangles, 5))
 
 
 def disconnected_bodies(triangles: list[Triangle]) -> list[list[Triangle]]:
@@ -199,7 +188,7 @@ def _triangle_area_nz(v1: Vec3, v2: Vec3, v3: Vec3) -> tuple[float, float]:
 
 def compute_adaptive_layers(triangles: list[Triangle], base_h: float = 0.2, max_h: float = 0.32,
                             *, min_h: float = 0.08, surface_error_mm: float | None = None,
-                            first_h: float | None = None, fine_surfaces: bool = False) -> list[tuple[float, float]]:
+                            first_h: float | None = None) -> list[tuple[float, float]]:
     """Return a local layer-height profile bounded by each face's cusp, h * |n_z|."""
     if surface_error_mm is not None and (not math.isfinite(surface_error_mm) or surface_error_mm <= 0):
         raise ValueError("surface error must be positive and finite")
@@ -210,7 +199,7 @@ def compute_adaptive_layers(triangles: list[Triangle], base_h: float = 0.2, max_
     if height < min_h:
         return []
     bins = math.ceil(height / min(0.25, max_h))
-    step, limits = height / bins, [min(base_h, max_h) if fine_surfaces else max_h] * bins
+    step, limits = height / bins, [max_h] * bins
     for tri in triangles:
         area, signed_nz = _triangle_area_nz(*tri)
         if not (nz := abs(signed_nz)) or not area:
@@ -220,8 +209,6 @@ def compute_adaptive_layers(triangles: list[Triangle], base_h: float = 0.2, max_
         limit = base_h if surface_error_mm is None or bed_face else surface_error_mm / nz
         if hi - lo <= base_h:
             limit = min(limit, base_h)
-        if fine_surfaces and nz >= 0.25 and not bed_face:
-            limit = min(limit, max(min_h, 0.8 * base_h))
         if limit < min_h - 1e-8 or (surface_error_mm is not None and first_h and not bed_face
                                     and lo < first_h - 1e-8 and first_h * nz > surface_error_mm + 1e-8):
             return []

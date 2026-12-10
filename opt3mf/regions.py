@@ -42,7 +42,7 @@ def _region_overrides(project: Project, triangles_by_obj: dict,
         first = float(project.get_effective("initial_layer_print_height", obj_id) or height)
         profile = geometry.compute_adaptive_layers(
             triangles, height, maximum, min_h=minimum, first_h=first,
-            surface_error_mm=surface_error_mm, fine_surfaces=goal == "quality",
+            surface_error_mm=surface_error_mm,
         )
         if not profile:
             if surface_error_mm is not None:
@@ -103,34 +103,6 @@ def with_regions(project: Project, plate: int = 1, *, goal="fast", sections=None
     return Project(project.path, data=project.repack(changes, strip_plate=plate))
 
 
-def coarser_layer_trial(project: Project, plate: int, oid: str, ceiling: float, surface_error_mm=None):
-    """Build editable Z ranges for a measured coarser height on one wide-wall recipe."""
-    if oid not in project.editable_objects(plate):
-        return None
-    _, ranges, protected = existing_regions(project)
-    index = project.object_indices()[oid]
-    if index in protected or "layer_height" in project.object_overrides(oid):
-        return None
-    height = float(project.get_effective("layer_height", oid) or 0)
-    maximum = min(ceiling, float(project.get_effective("max_layer_height", oid) or 0))
-    if not 0 < height < maximum:
-        return None
-    mesh = geometry.extract_triangles(io.BytesIO(project.data)).get(oid, [])
-    profile = geometry.compute_adaptive_layers(
-        mesh, height, maximum, min_h=float(project.get_effective("min_layer_height", oid) or 0) or height,
-        first_h=float(project.get_effective("initial_layer_print_height", oid) or height),
-        surface_error_mm=surface_error_mm)
-    # Studio applies editable Z ranges on projects where the profile alone slices at stock height.
-    bands = [(z, end, min(h, next_h), {}) for (z, h), (end, next_h) in zip(profile, profile[1:])
-             if min(h, next_h) != height]
-    peak = max((h for _, _, h, _ in bands), default=height)
-    if peak <= height:
-        return None
-    data = layer_config_ranges_xml({index: bands})
-    if len(ranges):
-        ranges.extend(ET.fromstring(data))
-        data = ET.tostring(ranges, encoding="utf-8", xml_declaration=True)
-    return Project(project.path, data=project.repack({LAYER_RANGES: data}, strip_plate=plate)), peak
 
 
 def structural_ranges(project: Project) -> dict:

@@ -48,7 +48,7 @@ def targets(mesh, cases):
         raise ValueError(grid.unavailable_reason)
     field, solved, unavailable = {}, [], set()
     for case in cases:
-        result = fea.solve(grid, {"E": 1.0, "rho": 1.0, "nu": 0.3}, section_case=case)
+        result = fea.solve(grid, {"E": 1.0, "nu": 0.3}, section_case=case)
         if reason := result.get("unavailable_reason"):
             if result.get("n_islands"):
                 raise ValueError(reason)

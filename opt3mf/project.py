@@ -137,6 +137,61 @@ def _copy_member(source, target, info, data, validated):
     target._didModify = True
 
 
+def repack_bytes(data, replaced, *, strip_gcode: bool = True, strip_plate: int | None = None, validated=None):
+    """Copy untouched zip entries, replacing given members and optionally stripping stale slice data."""
+    if validated is None:
+        validated = set()
+    stale = re.compile(r"^Metadata/plate_(\d+)\.gcode(\.md5)?$")
+    buf = io.BytesIO()
+    written: set[str] = set()
+    with zipfile.ZipFile(io.BytesIO(data), "r") as zin, zipfile.ZipFile(
+        buf, "w", zipfile.ZIP_DEFLATED
+    ) as zout:
+        for info in zin.infolist():
+            name = info.filename
+            if strip_gcode and (match := stale.fullmatch(name)) and (strip_plate is None or int(match[1]) == strip_plate):
+                continue
+            if strip_gcode and name == SLICE_INFO and strip_plate is None:
+                continue
+            payload = replaced.get(name)
+            if payload is None and not (strip_gcode and name in (SLICE_INFO, MODEL_SETTINGS)):
+                _copy_member(zin, zout, info, data, validated)
+                written.add(name)
+                continue
+            if payload is None:
+                payload = zin.read(info)
+            if strip_gcode and name == SLICE_INFO:
+                root = ET.fromstring(payload)
+                removed = False
+                for plate in root.findall("plate"):
+                    index = plate.find("metadata[@key='index']")
+                    if index is not None and index.get("value") == str(strip_plate):
+                        root.remove(plate)
+                        removed = True
+                if removed:
+                    payload = _xml_bytes(root)
+            if strip_gcode and name == MODEL_SETTINGS and b"gcode_file" in payload:
+                root = ET.fromstring(payload)
+                cleared = False
+                for position, plate in enumerate(root.findall("plate"), start=1):
+                    index = plate.find("metadata[@key='plater_id']")
+                    plate_no = index.get("value") if index is not None else str(position)
+                    if strip_plate is None or plate_no == str(strip_plate):
+                        gcode = plate.find("metadata[@key='gcode_file']")
+                        if gcode is not None and gcode.get("value"):
+                            gcode.set("value", "")
+                            cleared = True
+                if cleared:
+                    payload = _xml_bytes(root)
+            zout.writestr(info, payload)
+            written.add(name)
+        for name, payload in replaced.items():
+            if name not in written:
+                write_zip_entry(zout, name, payload)
+    return buf.getvalue()
+
+
+
 def component_path(model_path: str, component: ET.Element) -> str:
     path = next((value for attr, value in component.attrib.items()
                  if attr.rsplit("}", 1)[-1] == "path"), None)
@@ -420,10 +475,8 @@ def parse_stl(data: bytes) -> tuple[list[tuple[float, float, float]], list[tuple
     return out_v, out_t
 
 
-def plain_3mf_bytes(name: str, verts, tris, bed: tuple[float, float] = (180.0, 180.0)) -> bytes:
-    """Write a minimal single-mesh 3MF centred on the bed."""
-    x0, x1, y0, y1, z0, _ = _bbox_of(verts)
-    sx, sy, sz = bed[0] / 2 - (x0 + x1) / 2, bed[1] / 2 - (y0 + y1) / 2, -z0
+def plain_3mf_bytes(name: str, verts, tris) -> bytes:
+    """Write a minimal single-mesh 3MF; conversion centres it on the bed."""
     lines = [
         '<?xml version="1.0" encoding="utf-8"?>',
         f'<model xmlns="{NS_CORE}" xmlns:p="{NS_PROD}" unit="millimeter">',
@@ -441,7 +494,7 @@ def plain_3mf_bytes(name: str, verts, tris, bed: tuple[float, float] = (180.0, 1
         '  </object>',
         ' </resources>',
         ' <build>',
-        f'  <item objectid="1" transform="1 0 0 0 1 0 0 0 1 {sx:.6f} {sy:.6f} {sz:.6f}"/>',
+        '  <item objectid="1"/>',
         ' </build>',
         '</model>',
     ]
@@ -783,54 +836,8 @@ class Project:
         """Copy untouched entries and invalidate stale slice data."""
         if self.kind == "stl":
             raise ValueError("cannot repack raw .stl directly; bootstrap to .3mf first")
-        stale = re.compile(r"^Metadata/plate_(\d+)\.gcode(\.md5)?$")
-        buf = io.BytesIO()
-        written: set[str] = set()
-        with zipfile.ZipFile(io.BytesIO(self.data), "r") as zin, zipfile.ZipFile(
-            buf, "w", zipfile.ZIP_DEFLATED
-        ) as zout:
-            for info in zin.infolist():
-                name = info.filename
-                if strip_gcode and (match := stale.fullmatch(name)) and (strip_plate is None or int(match[1]) == strip_plate):
-                    continue
-                if strip_gcode and name == SLICE_INFO and strip_plate is None:
-                    continue
-                payload = replaced.get(name)
-                if payload is None and not (strip_gcode and name in (SLICE_INFO, MODEL_SETTINGS)):
-                    _copy_member(zin, zout, info, self.data, self._validated_members)
-                    written.add(name)
-                    continue
-                if payload is None:
-                    payload = zin.read(info)
-                if strip_gcode and name == SLICE_INFO:
-                    root = ET.fromstring(payload)
-                    removed = False
-                    for plate in root.findall("plate"):
-                        index = plate.find("metadata[@key='index']")
-                        if index is not None and index.get("value") == str(strip_plate):
-                            root.remove(plate)
-                            removed = True
-                    if removed:
-                        payload = _xml_bytes(root)
-                if strip_gcode and name == MODEL_SETTINGS and b"gcode_file" in payload:
-                    root = ET.fromstring(payload)
-                    cleared = False
-                    for position, plate in enumerate(root.findall("plate"), start=1):
-                        index = plate.find("metadata[@key='plater_id']")
-                        plate_no = index.get("value") if index is not None else str(position)
-                        if strip_plate is None or plate_no == str(strip_plate):
-                            gcode = plate.find("metadata[@key='gcode_file']")
-                            if gcode is not None and gcode.get("value"):
-                                gcode.set("value", "")
-                                cleared = True
-                    if cleared:
-                        payload = _xml_bytes(root)
-                zout.writestr(info, payload)
-                written.add(name)
-            for name, payload in replaced.items():
-                if name not in written:
-                    write_zip_entry(zout, name, payload)
-        return buf.getvalue()
+        return repack_bytes(self.data, replaced, strip_gcode=strip_gcode, strip_plate=strip_plate,
+                            validated=self._validated_members)
 
     def objects_on_plate(self, plate_idx: int) -> list[dict]:
         info = self.info()
@@ -893,14 +900,6 @@ class Project:
         return {m.get("key"): m.get("value") for m in obj.findall("metadata")
                 if m.get("key") and m.get("value") is not None} if obj is not None else {}
 
-    def set_object(self, object_id: str, key: str, value: str | None) -> dict[str, bytes]:
-        if not self.model_xml:
-            raise ValueError("not a Bambu 3MF project")
-        root = ET.fromstring(self.model_xml)
-        if (obj := self._object_el(root, object_id)) is None:
-            raise ValueError(f"object {object_id} not found")
-        _edit_object_metadata(obj, {key: value})
-        return {MODEL_SETTINGS: _xml_bytes(root)}
 
     def with_settings(self, changes, plate):
         if not changes:
@@ -1002,7 +1001,7 @@ class Project:
             self.plain_model_xml, bed_center_mm=bed_center, normalize_units=True, model_path=self.model_path,
         )
         return self.repack({
-            self.model_path: new_model if isinstance(new_model, bytes) else new_model.encode("utf-8"),
+            self.model_path: new_model,
             PROJECT_SETTINGS: _json_bytes(cfg),
             MODEL_SETTINGS: build_model_settings(wrappers),
         }, strip_gcode=False)

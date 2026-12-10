@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from array import array
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from functools import lru_cache
@@ -21,73 +20,28 @@ except ImportError:
 if not cython.compiled:
     from math import floor as _cell_index
 
-VERSION = 17
+VERSION = 18
 CELL, SAMPLE, REACH, OVERHANG, SLOPED, TOP_DEPTH, TOP_THIN_SHARE, VERTICAL = 1.0, 2.0, 3.0, 0.25, 0.1, 3.0, 0.10, 0.005
 ACROSS = (-0.4, -0.2, 0.0, 0.2, 0.4)
 WALLS = ("Outer wall", "Overhang wall")
 SOLID = (*WALLS, "Inner wall", "Internal solid infill", "Bridge", "Top surface", "Bottom surface",
          "Gap infill", "Floating vertical shell")
 ASPECTS = ("slopes", "walls", "air", "top", "bottom")
-OVERHANG_CLASSES = ("25-50", "50-75", "75-100")
 LIMIT_SHARE, MAX_QUALITY_CREDIT = 0.01, 1.5
 
 
-def _as_float(value, default: float) -> float:
-    if isinstance(value, (list, tuple)):
-        value = value[0] if value else None
-    try:
-        text = "" if value is None else str(value).strip().rstrip("%")
-        return float(text) if text else default
-    except (TypeError, ValueError):
-        return default
 
 
-def _as_int(value, default: int) -> int:
-    try:
-        return int(_as_float(value, float(default)))
-    except (TypeError, ValueError):
-        return default
 
 
-def _pos(mapping: dict, key: str, default: float) -> float:
-    v = _as_float(mapping.get(key), default)
-    return v if v > 0 else default
 
 
-def _section_inertia(settings: dict, w: float, d: float, h: float) -> float:
-    outer = _pos(settings, "outer_wall_line_width", 0.42)
-    inner = _pos(settings, "inner_wall_line_width", outer)
-    walls = max(0, _as_int(settings.get("wall_loops"), 2))
-    band = outer + (walls - 1) * inner if walls else 0.0
-    lh = _pos(settings, "layer_height", 0.2)
-    shells = sum(max(_as_float(settings.get(f"{s}_shell_thickness"), 0),
-                     _as_int(settings.get(f"{s}_shell_layers"), 3) * lh) for s in ("top", "bottom"))
-    solid_fraction = min(1.0, max(0.0, shells / h))
-    infill = min(1.0, max(0.0, _as_float(settings.get("sparse_infill_density"), 20.0) / 100.0))
-    return w * d**3 / 12 - (1 - solid_fraction) * (1 - infill) * max(0.0, w - 2 * band) * max(0.0, d - 2 * band)**3 / 12
 
 
-def stiffness_index(settings: dict, bbox: dict | None = None) -> float:
-    """Relative bending-stiffness index for print settings (weaker axis governs)."""
-    w, d, h = (_pos(bbox or {}, k, 20.0) for k in ("width", "depth", "height"))
-    return min(_section_inertia(settings, w, d, h), _section_inertia(settings, d, w, h))
 
 
-def stiffness_ratio(cur_settings: dict, base_settings: dict, bbox: dict | None = None) -> float:
-    """Stiffness of `cur_settings` relative to `base_settings`, as a percentage."""
-    base = stiffness_index(base_settings, bbox)
-    return 100.0 if base <= 0 else 100.0 * stiffness_index(cur_settings, bbox) / base
 
 
-def structural_volumes(gcode) -> dict[str, float]:
-    """Extruded volume in structural toolpaths, keyed by slicer feature."""
-    volumes = dict.fromkeys(("Outer wall", "Inner wall", "Top surface", "Bottom surface",
-                             "Sparse infill", "Internal solid infill", "Gap infill", "Bridge"), 0.0)
-    for feature, volume in zip(gcode.feat, gcode.volume):
-        name = gcode.features[feature]
-        if name in volumes:
-            volumes[name] += volume
-    return volumes
 
 
 class _Grid:
@@ -367,18 +321,6 @@ def _segment_distance(ax, ay, bx, by, cx, cy, dx, dy) -> float:
                _point_segment(cx, cy, ax, ay, bx, by), _point_segment(dx, dy, ax, ay, bx, by))
 
 
-def _median(pairs: list[tuple[float, float]]):
-    total = sum(w for _, w in pairs)
-    if not total:
-        return None
-    acc = 0.0
-    for v, w in sorted(pairs):
-        acc += w
-        if acc >= total / 2:
-            return v
-    return pairs[-1][0]
-
-
 def _key(a, i) -> tuple:
     return (round(a.x0[i], 2), round(a.y0[i], 2), round(a.x1[i], 2), round(a.y1[i], 2))
 
@@ -387,7 +329,7 @@ def _r(x, nd=3):
     return None if x is None else round(x, nd)
 
 
-def measure(a, trace=None, *, shell_depth_mm: float = TOP_DEPTH, classification=None, shell_sample=None) -> dict:
+def measure(a, *, shell_depth_mm: float = TOP_DEPTH) -> dict:
     """Measure the five quality aspects of a gcode.Analysis, with surface areas (mm²)."""
     shell_depth_mm = max(TOP_DEPTH, shell_depth_mm)
     ids = {name: i for i, name in enumerate(a.features)}
@@ -404,19 +346,9 @@ def measure(a, trace=None, *, shell_depth_mm: float = TOP_DEPTH, classification=
             bottom_layers.add(layer)
     z, step = [l["z"] for l in a.layers], a.layer_heights()
 
-    if classification is not None:
-        for name in ("walls", "top", "air", *OVERHANG_CLASSES, "bridges"):
-            classification[name] = (array("I"), array("d"), array("d"))
-
-    def remember(name, i, part, length):
-        if classification is not None:
-            idx, pts, lns = classification[name]
-            idx.append(i); pts.append(part); lns.append(length)
-
-    slope_area = slope_cusp = side_area = wall_len = wall_t = wall_area = top_len = top_t = top_area = 0.0
-    air_len = air_t = air_area = air_walls = air_bridges = inner_bridges = longest_bridge = overhang_area = 0.0
+    slope_area = slope_cusp = wall_len = wall_area = top_area = 0.0
+    air_len = air_area = air_bridges = longest_bridge = overhang_area = 0.0
     bridge_anchors = {k: {"paths": 0, "mm": 0.0} for k in ("both_ends", "unsupported_start", "unsupported_end", "neither_end", "on_bed")}
-    air_kind = {c: [0.0, 0.0] for c in (*OVERHANG_CLASSES, "bridges")}
     top_solid, bottom_solid = {}, {}
     walls_below: list[_Grid | None] = [None] * n_layers
     keys_below, other_grid, solid_grid = set(), {}, {}
@@ -437,8 +369,6 @@ def measure(a, trace=None, *, shell_depth_mm: float = TOP_DEPTH, classification=
                 thick += step[j]; layers += 1; j += direction
             key = (round(thick, 4), layers)
             target[key] = target.get(key, 0.0) + area
-            if shell_sample is not None:
-                shell_sample(face, px, py, z[layer], thick)
 
     for layer in sorted(bottom_layers):
         for i in by_layer[layer]:
@@ -518,13 +448,12 @@ def measure(a, trace=None, *, shell_depth_mm: float = TOP_DEPTH, classification=
             ln = math.hypot(x1 - x0, y1 - y0)
             if ln == 0:
                 continue
-            t, w = a.time[i], a.width[i]
+            w = a.width[i]
             if f in wall_f:
                 k = _key(a, i)
                 keys_here.add(k)
                 if f not in ovh_f and (below is None or k in keys_below or (k[2], k[3], k[0], k[1]) in keys_below):
-                    remember("walls", i, 1.0, 1.0)
-                    wall_len += ln; wall_t += t; wall_area += ln * h; side_area += ln * h
+                    wall_len += ln; wall_area += ln * h
                     continue
                 out, side_done, spacing = None, False, w - h * (1 - math.pi / 4)
                 _, n, pts = _road_samples(a, i)
@@ -532,9 +461,7 @@ def measure(a, trace=None, *, shell_depth_mm: float = TOP_DEPTH, classification=
                 for px, py in pts:
                     hit = below.nearest(px, py, REACH) if below is not None else None
                     d = hit[0] if hit else None
-                    if d is None or d < VERTICAL:
-                        side_area += part * h
-                    else:
+                    if d is not None and d >= VERTICAL:
                         cusp = 0.0
                         if below2 is not None:
                             hit2 = below2.nearest(hit[1], hit[2], REACH)
@@ -542,7 +469,6 @@ def measure(a, trace=None, *, shell_depth_mm: float = TOP_DEPTH, classification=
                                     and (hit[1] - px) * (hit2[1] - hit[1]) + (hit[2] - py) * (hit2[2] - hit[2]) > 0.5 * d * hit2[0]):
                                 cusp = h * d / math.hypot(d, h)
                         area = part * (math.hypot(d, h) if cusp else h)
-                        side_area += area
                         if cusp >= SLOPED * h:
                             slope_area += area; slope_cusp += cusp * area
                     if f in ovh_f:
@@ -565,28 +491,16 @@ def measure(a, trace=None, *, shell_depth_mm: float = TOP_DEPTH, classification=
                             hung = sum(not (walls_below[L - 1].within(px + lx * o * w, py + ly * o * w, 0.5 * w)
                                             or other_prev.within(px + lx * o * w, py + ly * o * w, 0.5 * w))
                                        for o in ACROSS) / len(ACROSS)
-                    if trace is not None:
-                        trace(i, part, d, hung)
-                    dt = t * part / ln
                     if hung >= OVERHANG:
-                        air_len += part; air_t += dt; air_area += part * w; air_walls += part; overhang_area += part * w
-                        name = "75-100" if hung >= 0.75 else "50-75" if hung >= 0.5 else "25-50"
-                        remember(name, i, part, ln); remember("air", i, part, ln)
-                        air_kind[name][0] += part; air_kind[name][1] += dt
+                        air_len += part; air_area += part * w; overhang_area += part * w
                     else:
-                        remember("walls", i, part, ln)
-                        wall_len += part; wall_t += dt; wall_area += part * h
+                        wall_len += part; wall_area += part * h
             elif f in bridge_f:
                 exposed = min(ln, bridge_exposure.get(i, 0.0))
-                inner_bridges += ln - exposed
                 if exposed:
-                    remember("bridges", i, exposed, ln); remember("air", i, exposed, ln)
-                    elapsed = t * exposed / ln
-                    air_len += exposed; air_t += elapsed; air_area += exposed * w; air_bridges += exposed
-                    air_kind["bridges"][0] += exposed; air_kind["bridges"][1] += elapsed
+                    air_len += exposed; air_area += exposed * w; air_bridges += exposed
             elif f in top_f:
-                remember("top", i, 1.0, 1.0)
-                top_len += ln; top_t += t; top_area += ln * w
+                top_area += ln * w
                 sample_shell("top", L, i, -1, top_solid)
         walls_below[L] = _Grid(a, [i for i in segs if a.feat[i] in wall_f])
         if L >= 2:
@@ -599,7 +513,7 @@ def measure(a, trace=None, *, shell_depth_mm: float = TOP_DEPTH, classification=
     def shell_summary(samples):
         weight = sum(samples.values())
         if not weight:
-            return dict.fromkeys(("solid_mm", "min_solid_mm", "solid_layers", "thin_solid_mm", "solid_coverage"))
+            return dict.fromkeys(("solid_mm", "min_solid_mm", "thin_solid_mm", "solid_coverage"))
         thin_area = rem = TOP_THIN_SHARE * weight
         thin_sum = 0.0
         for (thickness, _), area in sorted(samples.items()):
@@ -609,79 +523,24 @@ def measure(a, trace=None, *, shell_depth_mm: float = TOP_DEPTH, classification=
                 break
         return {"solid_mm": _r(sum(v * wt for (v, _), wt in samples.items()) / weight),
                 "min_solid_mm": _r(min(th for th, _ in samples)),
-                "solid_layers": _median([(c, wt) for (_, c), wt in samples.items()]),
                 "thin_solid_mm": _r(thin_sum / thin_area),
                 "solid_coverage": _r(sum(wt for (_, c), wt in samples.items() if c > 1) / weight)}
 
-    if classification is not None:
-        classification["lengths"] = {"walls": wall_len, "air": air_len, "top": top_len, **{n: p[0] for n, p in air_kind.items()}}
     return {
         "v": VERSION,
         "slopes": {"step_um": _r(1000 * slope_cusp / slope_area if slope_area else None, 1),
-                   "area_mm2": round(slope_area, 1), "share": _r(slope_area / side_area if side_area else None)},
-        "walls": {"speed": _r(wall_len / wall_t if wall_t else None, 2), "area_mm2": round(wall_area, 1),
-                  "length_mm": round(wall_len, 1),
+                   "area_mm2": round(slope_area, 1)},
+        "walls": {"area_mm2": round(wall_area, 1),
                   "seams_per_100mm": _r(100 * len(getattr(a, "seam_x", ())) / wall_len if wall_len else 0)},
-        "air": {"speed": _r(air_len / air_t if air_t else None, 2), "area_mm2": round(air_area, 1),
-                "walls_mm": round(air_walls, 1), "overhang_wall_area_mm2": round(overhang_area, 1),
+        "air": {"area_mm2": round(air_area, 1), "overhang_wall_area_mm2": round(overhang_area, 1),
                 "bridge_anchors": {k: {"paths": v["paths"], "mm": round(v["mm"], 1)} for k, v in bridge_anchors.items()},
                 "bridges_mm": round(air_bridges, 1), "longest_bridge_mm": round(longest_bridge, 1),
-                "kinds": {c: {"mm": round(ln, 1), "speed": _r(ln / t if t else None, 2)} for c, (ln, t) in air_kind.items()},
-                "hidden_bridges_mm": round(inner_bridges, 1),
                 "unsupported_start_mm": round(sum(bridge_anchors[k]["mm"] for k in ("unsupported_start", "neither_end")), 1)},
-        "top": {"speed": _r(top_len / top_t if top_t else None, 2), "area_mm2": round(top_area, 1), **shell_summary(top_solid)},
+        "top": {"area_mm2": round(top_area, 1), **shell_summary(top_solid)},
         "bottom": {"area_mm2": round(sum(bottom_solid.values()), 1), **shell_summary(bottom_solid)},
     }
 
 
-def local_shell_change(base, candidate, face, depth):
-    """Compare the thinnest candidate sample with stock at the same XY position."""
-    lowest = None
-
-    def sample(kind, x, y, z, thickness):
-        nonlocal lowest
-        if kind == face and (lowest is None or thickness < lowest[3]):
-            lowest = (x, y, z, thickness)
-
-    measure(candidate, shell_depth_mm=depth, shell_sample=sample)
-    surface = "Top surface" if face == "top" else "Bottom surface"
-    if lowest is None or surface not in base.features:
-        return None
-    x, y, target_z, thickness = lowest
-    surface_id, solid_ids = base.features.index(surface), {i for i, n in enumerate(base.features) if n in SOLID}
-    by_layer, surface_layers = [[] for _ in base.layers], set()
-    for i, layer in enumerate(base.layer):
-        if base.feat[i] in solid_ids:
-            by_layer[layer].append(i)
-        if base.feat[i] == surface_id:
-            surface_layers.add(layer)
-    steps = base.layer_heights()
-    tol = max(max(steps, default=0), max(candidate.layer_heights(), default=0)) + 0.005
-    matches = sorted(
-        (abs(base.layers[l]["z"] - target_z), l) for l in surface_layers
-        if abs(base.layers[l]["z"] - target_z) <= tol
-        and _Grid(base, [i for i in by_layer[l] if base.feat[i] == surface_id]).occupied(x, y)
-    )
-    if not matches or (len(matches) > 1 and abs(matches[0][0] - matches[1][0]) <= 0.005):
-        return None
-    layer = matches[0][1]
-    stock, direction = steps[layer], (-1 if face == "top" else 1)
-    layer += direction
-    while 1 <= layer < len(by_layer) and stock < max(TOP_DEPTH, depth) and _Grid(base, by_layer[layer]).occupied(x, y):
-        stock += steps[layer]; layer += direction
-    return {"face": face, "x": round(x, 3), "y": round(y, 3), "z": round(target_z, 3),
-            "stock_mm": round(stock, 4), "candidate_mm": round(thickness, 4)}
-
-
-def retime_quality(geometry, classification, times):
-    """Apply a new motion replay to the same ordered deposition."""
-    result = {**geometry, "walls": dict(geometry["walls"]), "top": dict(geometry["top"]),
-              "air": {**geometry["air"], "kinds": {k: dict(v) for k, v in geometry["air"]["kinds"].items()}}}
-    for name, length in classification["lengths"].items():
-        elapsed = sum(times[i] * part / seg_len for i, part, seg_len in zip(*classification[name]))
-        target = result[name] if name in ("walls", "air", "top") else result["air"]["kinds"][name]
-        target["speed"] = round(length / elapsed, 2) if elapsed else None
-    return result
 
 
 def air_regression(before: dict, after: dict, *, reoriented: bool = False) -> str | None:
@@ -734,7 +593,7 @@ def shell_regression(base: dict, candidate: dict, minimums: dict) -> str | None:
     return None
 
 
-def score(run: dict | None, base: dict | None, *, measured_shell=False) -> dict | None:
+def score(run: dict | None, base: dict | None) -> dict | None:
     if not run or not base or run.get("v") != base.get("v"):
         return None
     lower_is_better = {"slopes": ("step_um",), "walls": ("seams_per_100mm",),
@@ -754,8 +613,6 @@ def score(run: dict | None, base: dict | None, *, measured_shell=False) -> dict 
             missing.append(f"{name}.{metric}") if old is None or new is None else terms.append(ratio(old, new))
         if name in ("top", "bottom"):
             shell = ["solid_mm", "thin_solid_mm"]
-            if not measured_shell and not any(now.get(k) is not None for k in shell):
-                shell.append("solid_layers")
             thickness = 1.0
             for m in shell:
                 if now.get(m):
@@ -767,7 +624,7 @@ def score(run: dict | None, base: dict | None, *, measured_shell=False) -> dict 
             missing.append(f"{name}.solid_coverage") if old is None or new is None else terms.append(ratio(new, old))
             terms = [min(terms, default=1.0) * thickness]
         strength = math.exp(sum(map(math.log, terms)) / len(terms)) if terms and all(v > 0 for v in terms) else min(terms, default=1.0)
-        aspects[name] = {"score": strength, "floor": min(terms, default=1.0), "area_mm2": area, "now": now, "then": then}
+        aspects[name] = {"score": strength, "floor": min(terms, default=1.0), "area_mm2": area}
 
     if not aspects:
         return None
@@ -775,10 +632,8 @@ def score(run: dict | None, base: dict | None, *, measured_shell=False) -> dict 
     index = (math.exp(sum(x["area_mm2"] * math.log(x["score"]) for x in aspects.values()) / total)
              if all(x["score"] > 0 for x in aspects.values()) else 0.0)
     floor_terms = {**retention, **{n: round(100 * x["floor"], 2) for n, x in aspects.items() if x["area_mm2"] >= LIMIT_SHARE * total}}
-    for x in aspects.values():
-        x.update(weight=round(x["area_mm2"] / total, 4), score=round(100 * x["score"], 2), floor=round(100 * x["floor"], 2))
     return {"index": round(100 * index, 2), "worst": min(floor_terms.values()),
-            "aspects": aspects, "floor_terms": floor_terms, "missing": missing}
+            "floor_terms": floor_terms, "missing": missing}
 
 
 def shell_sampling_depth(settings_by_object: dict) -> float:
@@ -795,10 +650,9 @@ def cached_quality(gcode, depth, deposition, *, reuse):
     key, cache = digest.digest(), stats["geometry"]
     if key in cache:
         cache.move_to_end(key); count("geometry_hits")
-        return retime_quality(*cache[key], gcode.time)
-    cls = {}
-    quality = measure(gcode, shell_depth_mm=depth, classification=cls)
-    cache[key] = (quality, cls)
+        return cache[key]
+    quality = measure(gcode, shell_depth_mm=depth)
+    cache[key] = quality
     if len(cache) > 4:
         del cache[next(k for k in cache if k != stats.get("baseline_geometry"))]
     return quality

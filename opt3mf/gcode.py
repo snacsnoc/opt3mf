@@ -52,10 +52,6 @@ PART_ROLES = {"Inner wall", "Outer wall", "Overhang wall", "Sparse infill", "Int
               "Top surface", "Bottom surface", "Ironing", "Bridge", "Gap infill"}
 
 
-class RevisitSampleLimit(ValueError):
-    """The requested thermal analysis exceeds the sample budget."""
-
-
 class WallMove(NamedTuple):
     layer: int
     feed: float
@@ -241,73 +237,10 @@ def extrusion_width(a, i):
     return bead_width(volume, length, dz, height, free)
 
 
-def _thermal_revisits(deposit_start_s, layer_ids, layers, x0, y0, x1, y1, time, window_s, radius_mm):
-    cells = {}
-    hotspots = {}
-    hits = samples = comparisons = 0
-    deposition_mm = 0.0
-    for i, start in enumerate(deposit_start_s):
-        if start < 0:
-            continue
-        layer = layer_ids[i]
-        z = layers[layer]["z"]
-        dx, dy = x1[i] - x0[i], y1[i] - y0[i]
-        length = math.hypot(dx, dy)
-        n = max(1, math.ceil(length / radius_mm))
-        for j in range(n):
-            fraction = (j + 0.5) / n
-            x, y = x0[i] + dx * fraction, y0[i] + dy * fraction
-            at = start + time[i] * fraction
-            along = deposition_mm + length * fraction
-            cx, cy = math.floor(x / radius_mm), math.floor(y / radius_mm)
-            best = window_s
-            for ax in range(cx - 1, cx + 2):
-                for ay in range(cy - 1, cy + 2):
-                    recent = cells.get((ax, ay))
-                    if recent is None:
-                        continue
-                    while recent and at - recent[0][3] >= window_s:
-                        recent.popleft()
-                    for px, py, pz, then, prior_layer, path_mm in reversed(recent):
-                        comparisons += 1
-                        if comparisons > REVISIT_COMPARISON_LIMIT:
-                            raise RevisitSampleLimit(
-                                f"revisit search exceeds the {REVISIT_COMPARISON_LIMIT:,}-comparison work limit"
-                            )
-                        dt = at - then
-                        if dt >= best:
-                            break
-                        adjacent_path = prior_layer == layer and along - path_mm < 2 * radius_mm
-                        if (dt > 0 and not adjacent_path and abs(z - pz) <= radius_mm
-                                and math.hypot(x - px, y - py) <= radius_mm):
-                            best = dt
-                            break
-            if best < window_s:
-                hits += 1
-                key = (layer, cx, cy)
-                count, shortest = hotspots.get(key, (0, best))
-                hotspots[key] = count + 1, min(best, shortest)
-            cell = (cx, cy)
-            if cell not in cells:
-                cells[cell] = deque()
-            cells[cell].append((x, y, z, at, layer, along))
-            samples += 1
-        deposition_mm += length
-    ranked = sorted(hotspots.items(), key=lambda row: (-row[1][0], row[1][1], row[0]))[:20]
-    return {
-        "tier": "TOOLPATH_TIMING_PROXY", "physically_validated": False, "window_s": window_s,
-        "radius_mm": radius_mm, "samples": samples, "short_revisits": hits,
-        "hotspots": [{"layer": layer, "x_mm": round((x + .5) * radius_mm, 3),
-                      "y_mm": round((y + .5) * radius_mm, 3), "z_mm": layers[layer]["z"],
-                      "revisits": count, "min_interval_s": round(interval, 4)}
-                     for (layer, x, y), (count, interval) in ranked],
-    }
-
-
 class Analysis:
     """Result of analyze(): toolpath segments, per-layer data and time totals."""
 
-    def __init__(self, track_deposition: bool = False):
+    def __init__(self):
         self.config: dict[str, str] = {}
         self.header: dict[str, float | str] = {}
         self.features: list[str] = []
@@ -322,7 +255,6 @@ class Analysis:
         self.speed, self.flow, self.time, self.volume = array("f"), array("f"), array("f"), array("f")
         self.free_strands = set()
         self.uncertain_extrusion_features: set[int] = set()
-        self.deposit_start_s = array("d") if track_deposition else None
         self.feat = array("B")
         self.layer = array("H")
         self.tx0, self.ty0, self.tx1, self.ty1 = array("f"), array("f"), array("f"), array("f")
@@ -332,9 +264,6 @@ class Analysis:
         self.seam_x, self.seam_y = array("f"), array("f")
         self.seam_layer = array("H")
         self.total_s = 0.0
-        self.bambu_total_s = 0.0
-        self.bambu_roles_time: dict[int, float] = {}
-        self.bambu_moves_time: dict[int, float] = {}
         self.prepare_s = 0.0
         self.wall_beads = {"paths": 0, "length_mm": 0., "volume_mm3": 0., "width_length_mm": {},
                            "peak_flow_mm3_s": 0., "over_cap_s": 0., "known": True, "axis_limits_ok": True}
@@ -358,8 +287,8 @@ class Analysis:
             table.append(name)
             return len(table) - 1
 
-    def time_by_feature(self, bambu: bool = False) -> dict[str, float]:
-        roles, moves = (self.bambu_roles_time, self.bambu_moves_time) if bambu else (self.roles_time, self.moves_time)
+    def time_by_feature(self) -> dict[str, float]:
+        roles, moves = self.roles_time, self.moves_time
         out = {self.roles[r]: t for r, t in roles.items()}
         out["Travel"] = moves.get(TRAVEL, 0.0)
         return out
@@ -390,32 +319,6 @@ class Analysis:
     def extrusion_grams(self, feature_prefix: str) -> float | None:
         return self.extrusion_volume(feature_prefix, mass=True)
 
-    def thermal_revisits(self, window_s: float = 1.0, radius_mm: float = 0.8) -> dict:
-        """Flag short revisits to deposited material using motion-model timestamps."""
-        return self.prepare_thermal_revisits(window_s, radius_mm)()
-
-    def prepare_thermal_revisits(self, window_s: float = 1.0, radius_mm: float = 0.8):
-        if self.deposit_start_s is None:
-            raise ValueError("deposition tracking is required")
-        if not all(math.isfinite(v) and v > 0 for v in (window_s, radius_mm)):
-            raise ValueError("revisit window and radius must be positive and finite")
-        sample_limit = 1_000_000
-        projected = 0
-        for i, start in enumerate(self.deposit_start_s):
-            if start < 0:
-                continue
-            length = math.hypot(self.x1[i] - self.x0[i], self.y1[i] - self.y0[i])
-            ratio = length / radius_mm
-            if (not math.isfinite(ratio) or ratio > sample_limit - projected
-                    or not all(math.isfinite(v / radius_mm)
-                               for v in (self.x0[i], self.x1[i], self.y0[i], self.y1[i]))):
-                raise RevisitSampleLimit(f"revisit resolution exceeds the {sample_limit:,}-sample work limit")
-            projected += max(1, math.ceil(ratio))
-            if projected > sample_limit:
-                raise RevisitSampleLimit(f"revisit resolution exceeds the {sample_limit:,}-sample work limit")
-        return partial(_thermal_revisits, self.deposit_start_s, self.layer, self.layers,
-                       self.x0, self.y0, self.x1, self.y1, self.time, window_s, radius_mm)
-
     def layer_heights(self) -> list[float]:
         skip = {i for i, name in enumerate(self.features) if name in ("Bridge", "Ironing", "Support ironing")}
         votes: list[dict[float, float]] = [{} for _ in self.layers]
@@ -435,17 +338,6 @@ class Analysis:
         return out
 
 
-def _f32(x: float) -> float:
-    if not finite_time(x):
-        raise ReplayError("non-finite motion timing")
-    if cython.compiled and abs(x) <= 3.4028234663852886e38:
-        return cython.cast(cython.float, x)
-    try:
-        return struct.unpack("f", struct.pack("f", x))[0]
-    except OverflowError as exc:
-        raise ReplayError("motion timing exceeds the float32 range") from exc
-
-
 def _first(cfg: dict, key: str, default: float = 0.0) -> float:
     """Read the first tool value from a Studio scalar, comma-separated value, or list."""
     v = cfg.get(key)
@@ -463,7 +355,7 @@ def _slow_down_layer_time(config: dict) -> float:
     return _first(config, "slow_down_layer_time", 0.0) if _first(config, "slow_down_for_layer_cooling", 1) else 0.0
 
 
-def envelope(cfg, machine, calibrated):
+def envelope(cfg, machine):
     def limit(k):
         return _first(machine, k)
 
@@ -478,7 +370,7 @@ def envelope(cfg, machine, calibrated):
     feed = limit("machine_max_speed_e") * math.pi * (filament / 2) ** 2
     nominal = _first(cfg, "filament_max_volumetric_speed")
     # 28 on the A1 mini is a published ABS test point, never a measured PLA limit.
-    trial_flow = min(feed, max(nominal * 1.35, calibrated))
+    trial_flow = min(feed, nominal * 1.35)
     high = _first(cfg, "nozzle_temperature_range_high")
     thermal_limit = 300 if mini else _first(machine, "max_nozzle_temperature")
     if p1s:
@@ -532,7 +424,6 @@ def envelope(cfg, machine, calibrated):
         ),
         nominal_flow=nominal,
         experimental_flow=trial_flow,
-        calibrated_flow=calibrated,
         temp_high=min(high, thermal_limit),
         temp_low=_first(cfg, "nozzle_temperature_range_low"),
         min_layer=max(
@@ -764,8 +655,6 @@ def _append_arc(res, nseg, px, py, ex, ey, sz, dz, cx, cy, a0, turn, radius,
         res.speed.append(feedrate)
         res.flow.append(flow)
         res.time.append(0.0)
-        if res.deposit_start_s is not None:
-            res.deposit_start_s.append(-1.0)
         res.feat.append(feat)
         res.layer.append(layer)
         px, py = qx, qy
@@ -833,7 +722,6 @@ def _decode_replay_config(cfg, filament):
 def analyze(
     path: str | Path,
     *,
-    track_deposition: bool = False,
     wall_trace: WallTrace | None = None,
     path_trace: list[PathMove] | None = None,
     native_uncertainty: set[int] | None = None,
@@ -845,7 +733,7 @@ def analyze(
     wait_end_times = {}
     if path_trace is not None and wall_trace is None:
         wall_trace = WallTrace()
-    res = Analysis(track_deposition)
+    res = Analysis()
     cfg = res.config
     undefined = res._id(res.roles, "Undefined")
     custom_role = res._id(res.roles, "Custom")
@@ -963,9 +851,6 @@ def analyze(
             t = _block_time(b)
             move_t = t
             if b.volume_per_mm > 0:
-                if res.deposit_start_s is not None and b.seg >= 0:
-                    for offset in range(b.nseg):
-                        res.deposit_start_s[b.seg + offset] = res.total_s + move_t * offset / b.nseg
                 role_name = res.roles[b.role]
                 stats = res.feature_motion.get(role_name)
                 if stats is None:
@@ -1035,12 +920,10 @@ def analyze(
                 wall_trace.end_times[b.line] = res.total_s
                 if b.dist > 0:
                     wall_trace.entry_speeds.append(b.entry if b.acc_until > 0 else b.cr)
-            t32 = _f32(t)
-            res.bambu_total_s = _f32(res.bambu_total_s + t32)
-            res.bambu_roles_time[b.role] = _f32(res.bambu_roles_time.get(b.role, 0.0) + t32)
+            if not finite_time(t):
+                raise ReplayError("non-finite motion timing")
             if not (b.prepare and b.mtype == TRAVEL):
                 moves_time[b.mtype] = moves_time.get(b.mtype, 0.0) + t
-                res.bambu_moves_time[b.mtype] = _f32(res.bambu_moves_time.get(b.mtype, 0.0) + t32)
             roles_time[b.role] = roles_time.get(b.role, 0.0) + t
             layer_time[b.layer] = layer_time.get(b.layer, 0.0) + t
             lr = (b.layer, b.role)
@@ -1073,12 +956,10 @@ def analyze(
                 if routing is not None:
                     routing.wait_s += extra
                 res.total_s += extra
-                res.bambu_total_s = _f32(res.bambu_total_s + _f32(extra))
                 layer_time[layer_id] = layer_time.get(layer_id, 0.0) + extra
                 if r is not None:
                     lr = (layer_id, r)
                     layer_role_time[lr] = layer_role_time.get(lr, 0.0) + extra
-                    res.bambu_roles_time[r] = _f32(res.bambu_roles_time.get(r, 0.0) + _f32(extra))
                     roles_time[r] = roles_time.get(r, 0.0) + extra
             pending = []
         if not keep:
@@ -1351,8 +1232,6 @@ def analyze(
                 res.flow.append(flow)
                 record_commanded_flow(flow)
                 res.time.append(0.0)
-                if res.deposit_start_s is not None:
-                    res.deposit_start_s.append(-1.0)
                 res.feat.append(feat)
                 res.layer.append(min(layer_id, 65535))
                 res.extruded_mm += de * flow_factor

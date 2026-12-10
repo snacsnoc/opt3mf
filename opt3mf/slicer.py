@@ -11,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Condition, Event
 
-from .project import _copy_member, primary_model_path
+from .project import primary_model_path, repack_bytes
 from .runtime import run_stats, timed, write_json_atomic
 
 slice_processes = ContextVar("slice_processes", default=None)
@@ -206,24 +206,19 @@ class SliceResult:
     version: str
     return_code: int
     total_s: float
-    model_s: float
     grams: float
     feature_s: dict[str, float] = field(default_factory=dict)
     objects: list[dict] = field(default_factory=list)
-    wall_s: float = 0.0
     cached: bool = False
     warning: str = ""
     folder: Path | None = field(default=None, repr=False)
-    samples: int = 1
     noise_s: float | None = None
-    noise_g: float | None = None
     filament_g: dict[int, float] = field(default_factory=dict)
     replaced_by_presets: list[str] = field(default_factory=list)
     runs: int = 0
     gcode_sha256: str | None = None
     gcode_compressed: bool | None = None
     native_diagnostics: dict = field(default_factory=dict)
-    filament_changes: int | float | None = None
 
     @property
     def support_s(self) -> float:
@@ -237,9 +232,6 @@ class SliceResult:
     def tolerance_s(self) -> float:
         return max(0.5, 0.002 * self.total_s, 3 * (self.noise_s or 0))
 
-    def timing_verdict(self, reference_s: float, candidate_s: float) -> str:
-        gain = reference_s - candidate_s
-        return "tie" if abs(gain) <= max(self.tolerance_s, 0.002 * reference_s) else ("faster" if gain > 0 else "slower")
 
 
 class _InvalidSliceResult(RuntimeError):
@@ -258,36 +250,21 @@ def _plate_entry(result: dict, plate: int) -> dict:
 
 
 def _validated_filament_grams(entry: dict, plate: int) -> dict[int, float]:
-    def fail(msg: str):
-        raise _InvalidSliceResult(f"plate {plate}: {msg}")
-
     filaments = entry.get("filaments")
     if not isinstance(filaments, list) or not filaments:
-        fail("filaments list is empty or missing")
+        raise _InvalidSliceResult(f"plate {plate}: filaments list is empty or missing")
     out: dict[int, float] = {}
     for i, f in enumerate(filaments):
-        if not isinstance(f, dict):
-            fail(f"filaments[{i}] is not a dict")
-        if (raw_id := f.get("id")) is None:
-            fail(f"filaments[{i}] missing 'id'")
         try:
-            fid = int(raw_id)
-            if isinstance(raw_id, bool) or (isinstance(raw_id, float) and raw_id != fid):
+            fid, grams = int(f["id"]), float(f["total_used_g"])
+            if (isinstance(f["id"], bool) or isinstance(f["total_used_g"], bool)
+                    or (isinstance(f["id"], float) and f["id"] != fid)
+                    or not math.isfinite(grams) or grams < 0):
                 raise ValueError
-        except (TypeError, ValueError, OverflowError):
-            fail(f"filaments[{i}] id '{raw_id}' is not int-convertible")
-        if "total_used_g" not in f:
-            fail(f"filaments[{i}] missing 'total_used_g'")
-        try:
-            if isinstance(f["total_used_g"], bool):
-                raise ValueError
-            grams = float(f["total_used_g"])
-        except (TypeError, ValueError):
-            fail(f"filaments[{i}] total_used_g '{f['total_used_g']}' is not numeric")
-        if not math.isfinite(grams) or grams < 0:
-            fail(f"filaments[{i}] total_used_g is invalid ({grams})")
-        if fid in out:
-            fail(f"duplicate filament id {fid}")
+            if fid in out:
+                raise _InvalidSliceResult(f"plate {plate}: duplicate filament id {fid}")
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise _InvalidSliceResult(f"plate {plate}: filaments[{i}] invalid") from exc
         out[fid] = grams
     return out
 
@@ -338,7 +315,6 @@ def _from_result(result: dict, plate: int, sha: str, cached: bool, folder: Path 
     measured, filament_data = measurement
     total_s = measured["total_s"]
     warning = entry.get("warning_message") or ""
-    changes = entry.get("filament_change_times")
     def native_number(value):
         return value >= 0 if type(value) is int else type(value) is float and _finite(value)
 
@@ -351,24 +327,22 @@ def _from_result(result: dict, plate: int, sha: str, cached: bool, folder: Path 
     if native:
         native["source"] = "original_cached_slice" if cached else "fresh_slice"
     return SliceResult(
-        plate=plate, total_s=total_s, model_s=float(entry.get("main_predication", total_s) or total_s),
+        plate=plate, total_s=total_s,
         grams=measured["grams"], feature_s=measured["feature_s"],
         objects=[{"name": o.get("name"), "bbox": o.get("bbox")} for o in entry.get("objects", [])],
-        sha256=sha, return_code=0, wall_s=measured["wall_s"], cached=cached,
+        sha256=sha, return_code=0, cached=cached,
         warning=warning if isinstance(warning, str) else json.dumps(warning, sort_keys=True),
         folder=folder, filament_g=filament_data, version=version, native_diagnostics=native,
-        filament_changes=changes if _finite(changes, strict=True) else None,
         replaced_by_presets=(result.get("settings_replaced_by_presets")
                              or entry.get("settings_replaced_by_presets") or []),
     )
 
 
 def _with_samples(result: SliceResult, samples: list[dict], runs: int) -> SliceResult:
-    result.samples, result.runs = len(samples), runs
+    result.runs = runs
     if len(samples) > 1:
         times = [s["total_s"] for s in samples]
-        grams = [s["grams"] for s in samples]
-        result.noise_s, result.noise_g = max(times) - min(times), max(grams) - min(grams)
+        result.noise_s = max(times) - min(times)
     return result
 
 
@@ -461,16 +435,7 @@ def _with_application_tag(data: bytes) -> bytes | None:
         if opening is None:
             return None
         scene = scene[:opening.end()] + addition + scene[opening.end():]
-    buf = io.BytesIO()
-    with zipfile.ZipFile(io.BytesIO(data)) as source, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as target:
-        for info in source.infolist():
-            if info.filename == name:
-                target.writestr(info, scene.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
-            elif info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-                target.writestr(info, source.read(info), compress_type=zipfile.ZIP_DEFLATED)
-            else:
-                _copy_member(source, target, info, data, set())
-    return buf.getvalue()
+    return repack_bytes(data, {name: scene.encode("utf-8")}, strip_gcode=False)
 
 
 def _run_cli(data: bytes, plate: int, timeout: float, *, orca=False, package=False) -> tuple[Path, dict, str, tuple[dict, dict[int, float]]]:
@@ -674,8 +639,6 @@ def slice_issues(result: SliceResult, expected_warning: str) -> list[str]:
     return issues
 
 
-class SliceTimeMismatch(RuntimeError):
-    pass
 
 
 def check_fresh_slice(result: SliceResult, record: dict) -> None:
@@ -694,41 +657,3 @@ def check_fresh_slice(result: SliceResult, record: dict) -> None:
         raise RuntimeError(f"verification failed on plate {result.plate}: " + ", ".join(issues))
 
 
-def check_slice(result: SliceResult, record: dict) -> None:
-    if not isinstance(warning := record.get("warning", ""), str):
-        raise ValueError("invalid slicer warning in provenance")
-    issues = slice_issues(result, warning)
-    if (version := record.get("slicer_version")) is not None and result.version != version:
-        issues.append(f"slicer version {result.version} differs from {version}")
-    if not _finite(tolerance := record.get("tolerance_s", result.tolerance_s), strict=True):
-        raise ValueError("invalid time tolerance in provenance")
-    time_issue = None
-    for key, actual, tol, unit in (("time_s", result.total_s, tolerance, "s"), ("grams", result.grams, MASS_TOLERANCE_G, "g")):
-        if not _finite(expected := record.get(key), positive=True, strict=True):
-            raise ValueError(f"invalid {key} in provenance")
-        low = high = expected
-        if key == "time_s" and "time_range_s" in record:
-            tr = record["time_range_s"]
-            if not (isinstance(tr, list) and len(tr) == 2
-                    and all(_finite(v, positive=True, strict=True) for v in tr) and tr[0] <= expected <= tr[1]):
-                raise ValueError("invalid time range in provenance")
-            low, high = tr
-        if (diff := max(low - actual, actual - high, 0)) > tol:
-            msg = f"{key} differs by {diff:.3f}{unit} (tolerance {tol:g}{unit})"
-            if key == "time_s":
-                time_issue = msg
-            else:
-                issues.append(msg)
-    if "filament_g" in record:
-        expected = record["filament_g"]
-        if not isinstance(expected, dict) or any(not _finite(g, strict=True) for g in expected.values()):
-            raise ValueError("invalid per-filament grams in provenance")
-        exp, act = {str(k): g for k, g in expected.items()}, {str(k): g for k, g in result.filament_g.items()}
-        if exp.keys() != act.keys():
-            issues.append("filament IDs differ from provenance")
-        issues.extend(f"filament {k} usage differs from provenance" for k in exp.keys() & act.keys()
-                      if not math.isfinite(act[k]) or abs(exp[k] - act[k]) > MASS_TOLERANCE_G)
-    if issues:
-        raise RuntimeError(f"verification failed on plate {result.plate}: " + ", ".join(issues))
-    if time_issue:
-        raise SliceTimeMismatch(f"verification failed on plate {result.plate}: {time_issue}")

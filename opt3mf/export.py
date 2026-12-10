@@ -177,7 +177,7 @@ def baseline_provenance(plate, goal, experiment, output_sha, result, machine, **
         "output_sha256": output_sha, "time_s": result.total_s, "grams": result.grams,
         "tolerance_s": result.tolerance_s, "warning": result.warning,
         "slicer_version": result.version, "filament_g": result.filament_g,
-        "calibration": {"machine": machine}, **extra,
+        "machine": machine, **extra,
     }
 
 

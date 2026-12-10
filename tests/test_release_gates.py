@@ -12,22 +12,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from opt3mf import cli, export, slicer
-from opt3mf import optimize as ordinary_optimize
 
 ROOT = Path(__file__).resolve().parents[1]
-MULTIPLATE = ROOT / "examples/cases/multiplate.3mf"
 
 
 def result(plate=2, data=b"", **kw):
     return replace(slicer.SliceResult(plate, hashlib.sha256(data).hexdigest(),
-                   "test-version", 0, 42.0, 40.0, 3.0, runs=1), **kw)
-
-
-def fake_baseline(*, quality=None, diagnostics=None, settings_ids=(), bbox=None, **kw):
-    def _load(project, plate, budget, **_):
-        settings = {oid: project.settings_snapshot(oid) for oid in settings_ids}
-        return result(plate, project.data, **kw), {"diagnostics": diagnostics or {}, "quality": quality or {}}, settings, bbox or {}
-    return _load
+                   "test-version", 0, 42.0, 3.0, runs=1), **kw)
 
 
 class ReleaseGates(unittest.TestCase):
@@ -104,28 +95,6 @@ class ReleaseGates(unittest.TestCase):
         slicer.check_fresh_slice(fresh, record)
         with self.assertRaisesRegex(RuntimeError, "filament IDs differ"):
             slicer.check_fresh_slice(fresh, {**record, "filament_g": {"2": 3}})
-
-    def test_fresh_export_rejects_bridge_regression_with_matching_totals(self):
-        baseline_air = {"bridges_mm": 4, "longest_bridge_mm": 2, "area_mm2": 0}
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "output.3mf"
-
-            def fresh(path, plate, *, use_cache, gcode_dir, orca=False):
-                self.assertFalse(use_cache)
-                (gcode_dir / f"plate_{plate}.gcode").write_text("M83\n")
-                return result(plate, path.read_bytes(), folder=gcode_dir, gcode_compressed=False)
-
-            output = io.StringIO()
-            with redirect_stdout(output), \
-                 patch.object(ordinary_optimize, "_load_baseline", side_effect=fake_baseline(quality={"air": baseline_air})), \
-                 patch.object(ordinary_optimize, "_check_candidate_mesh"), \
-                 patch("opt3mf.slicer.slice_file", side_effect=fresh), \
-                 patch("opt3mf.quality.cached_quality", return_value={"air": {**baseline_air, "bridges_mm": 30}}):
-                code = cli.main(["optimize", str(MULTIPLATE), "-o", str(out), "--plate", "2", "--budget", "2"])
-            self.assertIn("exposed bridges increased from 4.0 to 30.0", output.getvalue())
-            self.assertEqual(code, 2)
-            self.assertFalse(out.exists())
-
 
 if __name__ == "__main__":
     unittest.main()

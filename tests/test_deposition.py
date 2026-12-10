@@ -79,7 +79,7 @@ G1 X12 Y5 E{bridge_e}
     def prepare(self, raw=GCODE):
         self.path.write_bytes(raw)
         trace = []
-        a = analyze(self.path, path_trace=trace, track_deposition=True)
+        a = analyze(self.path, path_trace=trace, )
         space = deposition.PrintSpace(self.mesh, (0, 0), a, trace, ENV)
         g = next(deposition.runs(trace, raw.splitlines(keepends=True)))
         plan = deposition.Variant(

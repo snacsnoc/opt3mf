@@ -10,8 +10,8 @@ from pathlib import Path
 
 from .runtime import cpu_pool
 
-from .gcode import RevisitSampleLimit, WallTrace, analyze, deposition_digest
-from .quality import air_regression, measure, retime_quality, score, shell_regression
+from .gcode import WallTrace, analyze, deposition_digest
+from .quality import air_regression, measure, score, shell_regression
 from .search import GOAL_PRESETS
 
 MOTION = {b"G0", b"G1", b"G2", b"G3"}
@@ -190,43 +190,8 @@ def _metrics(a):
             "near_cap_s": a.near_cap_s}
 
 
-def _record_revisits(record, scan):
-    try:
-        visits = scan()
-    except RevisitSampleLimit as exc:
-        fields = {"revisit_status": "skipped", "revisit_reason": str(exc)}
-    else:
-        fields = {"short_revisits": visits["short_revisits"], "revisit_samples": visits["samples"]}
-    record.update(fields)
-    return fields
-
-
 def native_trial(before):
     return {"increase_pct": 0, "saved_s": 0., "faster_moves": 0, "slower_moves": 0, **before}
-
-
-def defer_revisits(before, trial, source, selected):
-    def prepare(analysis, *records):
-        try:
-            return analysis.prepare_thermal_revisits()
-        except RevisitSampleLimit as exc:
-            for record in records:
-                record.update(revisit_status="skipped", revisit_reason=str(exc))
-            return None
-
-    same = selected is source
-    before_scan = prepare(source, before, trial) if same else prepare(source, before)
-    after_scan = None if same else prepare(selected, trial)
-
-    def finish():
-        if before_scan is not None:
-            fields = _record_revisits(before, before_scan)
-            if same:
-                trial.update(fields)
-        if after_scan is not None:
-            _record_revisits(trial, after_scan)
-
-    return finish
 
 
 def _junction_changes(before, after):
@@ -242,17 +207,17 @@ def _junction_changes(before, after):
     return {"faster": faster, "slower": slower, "max_abs_delta_mm_s": max_delta}
 
 
-def _replay_wall_trial(path, data, track_deposition):
+def _replay_wall_trial(path, data):
     path.write_bytes(data)
-    return _analyze_wall_trial(path, track_deposition)
+    return _analyze_wall_trial(path)
 
 
-def _analyze_wall_trial(path, track_deposition):
+def _analyze_wall_trial(path):
     trace = WallTrace()
-    return analyze(path, track_deposition=track_deposition, wall_trace=trace), trace
+    return analyze(path, wall_trace=trace), trace
 
 
-def run(verified, work, ceiling, protected, quality_base, goal, minimums, reoriented, record, *, shell_depth=0.0, replay=None, report_revisits=True, fast_minimums=None, include_native=False, selected_replay=None):
+def run(verified, work, ceiling, protected, quality_base, goal, minimums, reoriented, record, *, shell_depth=0.0, replay=None, fast_minimums=None, include_native=False, selected_replay=None):
     path = verified.gcode_path
     if path is None or path.suffix != ".gcode":
         raise ValueError("fresh verification G-code is unavailable")
@@ -261,7 +226,7 @@ def run(verified, work, ceiling, protected, quality_base, goal, minimums, reorie
     record["source_gcode_sha256"] = hashlib.sha256(raw).hexdigest()
     if replay is None:
         trace = WallTrace()
-        source = analyze(path, track_deposition=report_revisits, wall_trace=trace)
+        source = analyze(path, wall_trace=trace)
     else:
         source, trace = replay
     unavailable = record.get("edit_unavailable")
@@ -282,8 +247,6 @@ def run(verified, work, ceiling, protected, quality_base, goal, minimums, reorie
     trials = record["trials"] = []
     best = None
     seen = {}
-    classification = {}
-    measured = None
     prepared = []
     pool = cpu_pool.get()
     for pct in (() if unavailable else (10, 25, 40)):
@@ -309,11 +272,11 @@ def run(verified, work, ceiling, protected, quality_base, goal, minimums, reorie
         else:
             stage = work / f"trial-{pct}.gcode"
             stage.write_bytes(data)
-            future = pool.submit(_analyze_wall_trial, stage, report_revisits)
+            future = pool.submit(_analyze_wall_trial, stage)
             prepared.append((trial, data, edits, future))
     for trial, data, edits, future in prepared:
         a, candidate_trace = (future.result() if future is not None
-                              else _replay_wall_trial(work / "trial.gcode", data, report_revisits))
+                              else _replay_wall_trial(work / "trial.gcode", data))
         if deposition_digest(a) != geometry:
             raise ValueError("ordered deposition fingerprint changed")
         if (a.features != source.features or a.layers != source.layers
@@ -324,22 +287,19 @@ def run(verified, work, ceiling, protected, quality_base, goal, minimums, reorie
         trial["inner_wall_saved_s"] = record["before"]["inner_wall_s"] - trial["inner_wall_s"]
         trial["junction_changes"] = _junction_changes(trace.entry_speeds, candidate_trace.entry_speeds)
         reason = None
-        if measured is None or not classification:
-            measured = q = measure(a, shell_depth_mm=shell_depth, classification=classification)
-        else:
-            q = retime_quality(measured, classification, a.time)
+        q = measure(a, shell_depth_mm=shell_depth)
         if goal == "yolo":
             trial["quality"] = q
         else:
             if fast_minimums is not None:
                 from .quality import fast_construction_regression
                 reason = fast_construction_regression(quality_base, q, fast_minimums)
-                rated = score(q, quality_base, measured_shell=True)
+                rated = score(q, quality_base)
             else:
                 rated = score(q, quality_base)
                 reason = shell_regression(quality_base, q, minimums) or air_regression(
                     quality_base.get("air") or {}, q.get("air") or {}, reoriented=reoriented)
-            floor = GOAL_PRESETS[goal][1]["quality_worst"][1]
+            floor = GOAL_PRESETS[goal]["quality_worst"][1]
             if rated:
                 trial.update(quality_index=rated["index"], quality_floor_terms=rated["floor_terms"])
             if not rated or rated["worst"] < floor:
@@ -366,8 +326,6 @@ def run(verified, work, ceiling, protected, quality_base, goal, minimums, reorie
     else:
         trial, data, edits, selected, selected_trace = best
     final = update_estimates(data, selected, selected_trace)
-    finish_revisits = (defer_revisits(record["before"], trial, source, selected)
-                       if report_revisits else None)
     record["selected_pct"] = trial["increase_pct"]
     record["final_gcode_sha256"] = hashlib.sha256(final).hexdigest()
     # The winning edit was already verified before updating time and progress.
@@ -376,10 +334,10 @@ def run(verified, work, ceiling, protected, quality_base, goal, minimums, reorie
         verify_moves(lines, final, edits)
     if same_motion and selected_replay is not None:
         selected_replay.append(selected)
-    return final, source, trial, edits, finish_revisits
+    return final, source, trial, edits
 
 
-def wall_limits(state, base_project, plate, cal_caps, default_speed=None):
+def wall_limits(state, base_project, plate, default_speed=None):
     ids = {o["id"] for o in state.objects_on_plate(plate)}
     if not ids or ids != state.editable_objects(plate):
         raise ValueError("plate contains locked, painted or shared objects")
@@ -397,8 +355,6 @@ def wall_limits(state, base_project, plate, cal_caps, default_speed=None):
     if not all(math.isfinite(speed) and speed > 0 for speed in speeds):
         raise ValueError("inner-wall speed ceiling is unavailable")
     ceiling = min(speeds)
-    if "inner_wall_speed" in cal_caps:
-        ceiling = min(ceiling, (math.ceil(cal_caps["inner_wall_speed"] * 60) - 1) / 60)
     from .regions import structural_ranges
 
     ranges = structural_ranges(state)

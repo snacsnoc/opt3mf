@@ -16,7 +16,7 @@ class YoloTests(unittest.TestCase):
                     settings_snapshot=lambda oid: {"outer_wall_speed": value},
                     object_overrides=lambda oid: {"outer_wall_speed": "100"},
                 )
-                args = (project, {"2"}, {"2": {"Outer wall": 100}}, 250, {}, 1)
+                args = (project, {"2"}, {"2": {"Outer wall": 100}}, 250, 1)
                 self.assertEqual(list(search.scoped_wall_speeds(*args)), [])
                 self.assertIn("200", [speed for _, _, speed, _ in search.scoped_wall_speeds(
                     *args, allow_overrides=True)])
@@ -59,16 +59,28 @@ class YoloTests(unittest.TestCase):
 
     def test_flow_checks_keep_their_reference(self):
         row = {"configured_flow": 22, "peak_commanded_flow": 29.7}
-        env = {"nominal_flow": 22, "calibrated_flow": 0}
+        env = {"nominal_flow": 22}
         self.assertIsNotNone(yolo._unsupported_flow(row, env, {}))
         self.assertIsNotNone(yolo._unsupported_flow(row, {**env, "nominal_flow": 0}, {}))
         stock = {**row, "peak_replay_flow_by_tool": {"0": 21}}
         candidate = {"peak_commanded_flow": 27, "peak_replay_flow_by_tool": {"0": 25}}
         self.assertIsNotNone(yolo._unsupported_flow(candidate, env, stock))
-        self.assertIsNone(yolo._unsupported_flow(row, {**env, "calibrated_flow": 30}, {}))
         multi = {**env, "multi_filament": True, "filament_max_volumetric_speed": [22, 12]}
         stock = {"peak_replay_flow_by_tool": {"0": 22, "1": 12}}
         self.assertIn("tool 1", yolo._unsupported_flow({"peak_commanded_flow_by_tool": {"1": 20}}, multi, stock))
+
+    def test_goal_floor_rejects_placement_regressions(self):
+        quality = {"v": 18, "walls": {"area_mm2": 10, "seams_per_100mm": 5}}
+        control = {"sections": [1.0], "quality": quality, "weakest_capacity_ratio": 1.0, "grams": 10}
+        rejected = {**control, "piece_quality_rejections": ["placement 2: measured bottom shell below 0.4 mm"]}
+        self.assertIn("placement 2", yolo._goal_floor_issue(control, rejected, "balanced"))
+        unknown = {**control, "piece_capacity_rejection": "unknown capacity for placements 2"}
+        self.assertEqual(yolo._goal_floor_issue(control, unknown, "balanced"),
+                         "unknown capacity for placements 2")
+        weak_piece = {**control, "piece_quality_worst": 90}
+        self.assertIn("placement quality 90", yolo._goal_floor_issue(control, weak_piece, "balanced"))
+        clean = {**control, "piece_quality_worst": 99, "weakest_capacity_ratio": 0.99}
+        self.assertIsNone(yolo._goal_floor_issue(control, clean, "balanced"))
 
     def test_flow_extrapolation_with_hard_machine_bounds(self):
         cfg = dict(
@@ -91,7 +103,7 @@ class YoloTests(unittest.TestCase):
         )
         installed = dict(cfg)
         cfg["machine_max_acceleration_x"] = cfg["machine_max_acceleration_y"] = 6000
-        env = gcode.envelope(cfg, installed, 0)
+        env = gcode.envelope(cfg, installed)
         self.assertGreater(env["experimental_flow"], 21)
         self.assertLessEqual(env["experimental_flow"], env["feed_ceiling_mm3_s"])
         self.assertEqual(env["temp_high"], 300)
@@ -112,7 +124,7 @@ class YoloTests(unittest.TestCase):
         self.assertIn({"inner_wall_speed": "179"}, trials)
 
         with self.assertRaisesRegex(ValueError, "physical motion"):
-            gcode.envelope(cfg, {}, 0)
+            gcode.envelope(cfg, {})
 
 
     def test_collision_midsegment_rejected_even_with_both_ends_on_bed(self):

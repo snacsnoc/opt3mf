@@ -30,7 +30,7 @@ def run_optimized(cases: list[Path], work: Path, budget: int, goal: str = "fast"
         f"Bambu Studio {studio_version()} · {goal} goal · budget {budget} including cached evaluations",
         "",
         ("Time is G-code replay and material is the slicer estimate. Each published plate was verified."
-         if goal == "yolo" else "Time and material are slicer estimates. Each winner was freshly verified."),
+         if goal == "yolo" else "Time is G-code replay and material is the slicer estimate. Each winner was freshly verified."),
         "",
         "| Case | Plate | Baseline s / g | Winner s / g | Time saved | Fresh slices |",
         "|------|-------|----------------|--------------|------------|--------------|",
@@ -78,12 +78,14 @@ def run_optimized(cases: list[Path], work: Path, budget: int, goal: str = "fast"
                 saving = 100 * (1 - selected["replay_s"] / base["replay_s"])
                 lines.append(f"| {source.stem} | {index} | {base['replay_s']:.1f} / {base['grams']:.3f} "
                              f"| {selected['replay_s']:.1f} / {selected['grams']:.3f} | {saving:.1f}% "
-                             f"| {record['slices_used']} |")
+                             f"| {record['budget_used']} |")
                 continue
+            base, selected = record["original"], record["selected"]
+            saving = 100 * (1 - selected["replay_s"] / base["replay_s"])
             lines.append(
-                f"| {source.stem} | {index} | {record['base_time_s']:.1f} / {record['base_grams']:.3f} "
-                f"| {record['time_s']:.1f} / {record['grams']:.3f} | {record['improvement_pct']:.1f}% "
-                f"| {record['slices_used']} |"
+                f"| {source.stem} | {index} | {base['replay_s']:.1f} / {base['grams']:.3f} "
+                f"| {selected['replay_s']:.1f} / {selected['grams']:.3f} | {saving:.1f}% "
+                f"| {record['budget_used']} |"
             )
     return lines + [""]
 

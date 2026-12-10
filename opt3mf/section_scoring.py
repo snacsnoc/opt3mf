@@ -153,7 +153,7 @@ def _contact_groups(roads):
     return [root(i) for i in range(len(roads))]
 
 
-def _section_bins(spanning, axis, depths, start, step, count, inertias=None):
+def _section_bins(spanning, axis, depths, start, step, count):
     """Bin areas, section moduli and second moments for every spanning group."""
     areas, moduli = array("d", [0.0]) * count, {d: [0.0] * count for d in depths}
     for group in spanning:
@@ -192,8 +192,6 @@ def _section_bins(spanning, axis, depths, start, step, count, inertias=None):
                     if arm > 0:
                         moment = max(0.0, second - first * center)
                         moduli[d][j] += moment / arm
-                        if inertias is not None:
-                            inertias[d][j] += moment
     return {("tension", None): areas, **{("bending", AXES[d]): moduli[d] for d in depths},
             ("torsion", None): [a + b for a, b in zip(*moduli.values())]}
 
@@ -282,17 +280,15 @@ def part_roads(gcode):
 
 
 @timed("structural_sections_s")
-def section_proxies(gcode, cases, rotation=IDENTITY, offset=(0, 0, 0), *, bending_compliance=None):
+def section_proxies(gcode, cases, rotation=IDENTITY, offset=(0, 0, 0)):
     """Weakest connected sections between opposing fixture bands."""
-    if bending_compliance is not None:
-        bending_compliance[:] = [None] * len(cases)
     roads, center_heights = part_roads(gcode)
     if not roads:
         return [None] * len(cases)
 
     resolution = median(high - low for _, _, _, _, low, high, _, _ in roads)
     groups = _project_roads(roads, center_heights, _contact_groups(roads), rotation, offset)
-    values, compliances, fixtures = {}, {}, defaultdict(set)
+    values, fixtures = {}, defaultdict(set)
     for c in cases:
         if c["kind"] != "torsion" or c.get("round_shaft"):
             fixtures[AXES.index(c["axis"]), *c["fixture_planes_mm"]].add((c["kind"], c.get("depth")))
@@ -302,27 +298,13 @@ def section_proxies(gcode, cases, rotation=IDENTITY, offset=(0, 0, 0), *, bendin
         count = max(1, math.ceil((end - start) / resolution))
         step, depths = (end - start) / count, [d for d in range(3) if d != axis]
         spanning = [g for g in groups.values() if _spans_fixtures(g, axis, start + 1e-7, end - 1e-7)]
-        inertias = ({d: [0.0] * count for d in depths}
-                    if bending_compliance is not None and len(spanning) == 1
-                    and any(kind == "bending" for kind, _ in requested) else None)
-        coarse, fine = _section_bins(spanning, axis, depths, start, step, count, inertias), {}
+        coarse, fine = _section_bins(spanning, axis, depths, start, step, count), {}
         for kind, depth in requested:
             profile = coarse[kind, depth]
             j = min(range(count), key=profile.__getitem__)
             if j not in fine:
                 fine[j] = _section_bins(spanning, axis, depths, start + j * step, step / 4, 4)
             values[axis, start, end, kind, depth] = min(profile[j], *fine[j][kind, depth])
-            if inertias is not None and kind == "bending":
-                moments = inertias[AXES.index(depth)]
-                if all(v > 0 for v in moments):
-                    # Integrate M²/I for a unit transverse force at the far fixture, with E=1.
-                    compliances[axis, start, end, depth] = sum(
-                        ((end - start - (i + 0.5) * step) ** 2 + step ** 2 / 12) * step / value
-                        for i, value in enumerate(moments))
-    if bending_compliance is not None:
-        for i, c in enumerate(cases):
-            if c["kind"] == "bending":
-                bending_compliance[i] = compliances.get((AXES.index(c["axis"]), *c["fixture_planes_mm"], c["depth"]))
     return [values.get((AXES.index(c["axis"]), *c["fixture_planes_mm"], c["kind"], c.get("depth")))
             if c["kind"] != "torsion" or c.get("round_shaft") else None for c in cases]
 
@@ -351,8 +333,7 @@ def check_load_paths(parent, candidate):
 
 
 def rank(control, candidate):
-    speed = (control["replay_s"] + control.get("wasted_time_per_success_s", 0)) / (
-        candidate["replay_s"] + candidate.get("wasted_time_per_success_s", 0))
+    speed = control["replay_s"] / candidate["replay_s"]
     ratios = [v / b if b is not None and b > 0 and v is not None else None
               for b, v in zip(control["sections"], candidate["sections"], strict=True)]
     known = [r for r in ratios if r is not None]
@@ -363,6 +344,5 @@ def rank(control, candidate):
         "physical_strength": "UNKNOWN", "print_yield": "UNKNOWN",
         "unknown_cases": [i for i, r in enumerate(ratios) if r is None],
         "ranking_basis": "neutral only for unknown cases; physical capacity unmeasured",
-        "unknown_capacity_sensitivity": {str(a): utility(a) for a in (0.6, 1.0, 1.4)},
         "break_even_capacity_at_equal_yield": candidate["replay_s"] / control["replay_s"],
     }

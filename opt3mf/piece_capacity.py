@@ -8,7 +8,7 @@ from . import geometry
 from .gcode import ARC_CHORD_MM, Analysis, _tool_setting, deposition_digest, extrusion_width, road_z
 from .geometry_checks import mesh_identity, plate_offset
 from .quality import (
-    BottomShell, _point_segment, air_regression, bottom_shell_defect, measure, retime_quality, score, shell_regression,
+    BottomShell, _point_segment, air_regression, bottom_shell_defect, measure, score, shell_regression,
 )
 from .section_scoring import IDENTITY, PART, mat_vec as _unrotate, prepare_load_cases, section_proxies
 
@@ -211,112 +211,6 @@ def measure_body_sections(gcode, cases, rotation, offset, *, components=None, se
     return out
 
 
-def single_capacity(project, input_sha, plate, result, replay, *, report_bending=False):
-    from types import SimpleNamespace
-    from .runtime import count as count_event, key, placement_offset, read_json_cache, write_json_cache
-
-    try:
-        placed = placements(project, plate)
-    except ValueError:
-        placed = {}
-    if len(placed) != 1 or result.gcode_path is None:
-        return None, {"unavailable": "requires one attributable printable placement" if len(placed) != 1 else "missing baseline G-code"}
-    ((oid, mesh),), sections = placed.items(), {}
-    cases, source, _ = prepare_body_loads(project.path.with_suffix(".loads.json"), input_sha, oid, mesh)
-    bending = report_bending and source == "declared" and all(c["kind"] == "bending" for c in cases)
-
-    def valid_series(series):
-        try:
-            return (isinstance(series, list) and len(series) == len(cases)
-                    and all(v is None or (type(v) in (int, float) and math.isfinite(v)) for v in series))
-        except OverflowError:
-            return False
-
-    def measure_sections(state, gcode, rotation=None, *, cache_path=None, cache_key=None):
-        if _extrusion_issue(gcode, PART):
-            return [None] * len(cases), None
-        try:
-            offset = placement_offset(state, plate, gcode, oid=oid, rotation=rotation, mesh=mesh)
-        except ValueError:
-            return [None] * len(cases), None
-        rotation = rotation or IDENTITY
-        sig = (deposition_digest(gcode), tuple(map(tuple, rotation)), offset)
-        if sig in sections:
-            count_event("replayed_section_hits")
-        else:
-            compliance = [] if bending else None
-            try:
-                values = section_proxies(gcode, cases, rotation, offset, bending_compliance=compliance)
-            except ValueError:
-                return [None] * len(cases), None
-            sections[sig] = values, compliance
-        values, compliance = sections[sig]
-        if cache_path is not None and valid_series(values) and (compliance is None or valid_series(compliance)):
-            write_json_cache(cache_path, {"key": cache_key, "sections": sections[sig]}, allow_nan=False)
-        return values, compliance
-
-    reference, base_compliance = measure_sections(project, replay(result.gcode_path))
-    stiffness_available = bool(base_compliance and all(_pos_finite(v) for v in base_compliance))
-    measured = [i for i, v in enumerate(reference) if _pos_finite(v)]
-    evidence = {"load_source": source, "load_cases": cases, "baseline_sections": reference}
-    if not measured or (source == "declared" and len(measured) != len(cases)):
-        return None, {**evidence, "unavailable": "no comparable deposited baseline for the requested loads"}
-    if stiffness_available:
-        evidence["baseline_bending_compliance"] = base_compliance
-
-    load_key = key([cases, bending])
-
-    def score_capacity(state, gcode=None, rotation=None, *, summary=None, replay_path=None, cached_slice=None):
-        hit = None
-        cache_path = cache_key = None
-        if plate > 1 and cached_slice is not None and rotation is None:
-            path, project_sha, gcode_sha = cached_slice
-            if project_sha == state.sha256 and gcode_sha:
-                cache_path = path
-                cache_key = key([plate, project_sha, gcode_sha, load_key])
-
-                def read_sections(record):
-                    if record["key"] != cache_key:
-                        return None
-                    values, compliance = record["sections"]
-
-                    if valid_series(values) and (valid_series(compliance) if bending else compliance is None):
-                        return values, compliance
-                    return None
-
-                hit = read_json_cache(cache_path, read_sections, hit_event="persisted_section_hits")
-        # Later plates need replayed roads to validate the bed before resolving the grid offset.
-        if summary is not None and plate == 1:
-            try:
-                offset = (*plate_offset(state, plate, SimpleNamespace(config=summary["diagnostics"]["config"])), 0)
-                hit = sections.get((summary["deposition_digest"], tuple(map(tuple, rotation or IDENTITY)), offset))
-            except ValueError:
-                hit = None
-            if hit is not None:
-                count_event("summary_section_hits")
-        if hit is None and gcode is None:
-            gcode = replay_path()
-        values, compliance = (measure_sections(state, gcode, rotation, cache_path=cache_path, cache_key=cache_key)
-                              if hit is None else hit)
-        ratios = capacity_ratios(oid, reference, values, floor=None)
-        weakest = min(ratios[i] for i in measured) if all(ratios[i] is not None for i in measured) else None
-        capacity_pct = None if weakest is None else 100 * weakest
-        metrics = {"deposited_capacity_pct": capacity_pct,
-                   "deposited_capacity": {**evidence, "sections": values, "capacity_ratios": ratios,
-                                          "weakest_capacity_ratio": weakest}}
-        if stiffness_available:
-            stiffness = (100 * min(b / v for b, v in zip(base_compliance, compliance, strict=True))
-                         if compliance and all(_pos_finite(v) for v in compliance) else None)
-            metrics.update(bending_stiffness_pct=stiffness,
-                           balanced_structure_pct=capacity_pct if stiffness is None else stiffness)
-            metrics["deposited_capacity"]["bending_compliance"] = compliance
-        return metrics
-
-    return score_capacity, {**evidence, "sections": reference,
-                            "capacity_ratios": [1.0 if i in measured else None for i in range(len(cases))],
-                            "weakest_capacity_ratio": 1.0}
-
-
 def capacity_ratios(oid, reference, sections, floor=0.995):
     ratios = [v / s if _pos_finite(s) and v is not None and math.isfinite(v) else None
               for s, v in zip(reference, sections, strict=True)]
@@ -327,20 +221,17 @@ def capacity_ratios(oid, reference, sections, floor=0.995):
 
 def _placement_measurement(view, cases, pose, shift, depth, need_sections, need_quality):
     sections = section_proxies(view, cases, pose, shift) if need_sections else None
-    classification = {}
-    quality = measure(view, shell_depth_mm=depth, classification=classification) if need_quality else None
-    return sections, quality, classification
+    quality = measure(view, shell_depth_mm=depth) if need_quality else None
+    return sections, quality
 
 
-def comparison(project, input_sha, plate, baseline, depth, *, quality_only=False, capacity_floor=0.995,
-               quality_floor=92, verify_mesh=False, geometry_check=None, measure_only=False, defer_baseline=False,
-               baseline_memo=None, translated=False, defer_baseline_geometry=False, diagnose_bottom=False):
+def comparison(project, input_sha, plate, baseline, depth, *, baseline_memo=None):
     stock = {} if baseline_memo is None else baseline_memo.setdefault((project, baseline, plate, depth), {})
     meshes = stock["meshes"] if "meshes" in stock else stock.setdefault("meshes", placements(project, plate))
     declaration = project.path.with_suffix(".loads.json")
-    if not quality_only and declaration.exists():
+    if declaration.exists():
         raise ValueError("multi-piece load declarations require explicit per-piece ownership")
-    cases = {} if quality_only else {oid: prepare_load_cases(declaration, input_sha, _mesh_spans(m), mesh=m)[0] for oid, m in meshes.items()}
+    cases = {oid: prepare_load_cases(declaration, input_sha, _mesh_spans(m), mesh=m)[0] for oid, m in meshes.items()}
     minimums = {oid: {f: float(project._setting_text(project.settings_snapshot(oid).get(f"{f}_shell_thickness")) or 0)
                       for f in ("top", "bottom")} for oid in meshes}
     mesh_boxes = {oid: geometry.compute_footprint(m) for oid, m in meshes.items()}
@@ -349,12 +240,11 @@ def comparison(project, input_sha, plate, baseline, depth, *, quality_only=False
                          if hasattr(project, "sha256") and hasattr(project, "info") else None)
     sections_by_geom, shell_defects, stock_shells = {}, {}, {}
     quality_by_replay = stock.setdefault("quality_by_replay", {})
-    stock_cls = stock.setdefault("quality_classification", {})
 
     # Keep one set of views across comparators that share this mesh and baseline.
     recent = stock.setdefault("road_views", {})
 
-    def measurements(state, gcode, rotation=None, target=None, *, stock=None, capacity_only=False, defer_sections=False):
+    def measurements(state, gcode, rotation=None, target=None, *, stock=None):
         signatures = {}
         if stock is not None and "views" in stock:
             (offset, views), current = stock["views"], meshes
@@ -385,12 +275,7 @@ def comparison(project, input_sha, plate, baseline, depth, *, quality_only=False
                     for span in template.source_spans:
                         view.time.extend(gcode.time[span])
             else:
-                try:
-                    groups = split_roads(gcode, boxes, offset, labels)
-                except ValueError:
-                    if capacity_only and not _extrusion_issue(gcode, PART | SUPPORT):
-                        return None
-                    raise
+                groups = split_roads(gcode, boxes, offset, labels)
                 views = {oid: _view(gcode, rows) for oid, rows in groups.items()}
                 if key is not None:
                     recent.update(key=key, views=views, signatures=signatures)
@@ -399,7 +284,7 @@ def comparison(project, input_sha, plate, baseline, depth, *, quality_only=False
         result, prepared = {}, []
         pool = cpu_pool.get()
         for oid, view in views.items():
-            moved = translated or (rotation is not None and oid == target)
+            moved = rotation is not None and oid == target
             pose = (rotation or IDENTITY) if moved else IDENTITY
             shift = tuple(d + a - b for d, a, b in zip(offset, geometry.mat_vec(pose, meshes[oid][0][0]), current[oid][0][0])) if moved else offset
             if not any(view.features[f] in PART for f in view.feat):
@@ -407,54 +292,44 @@ def comparison(project, input_sha, plate, baseline, depth, *, quality_only=False
             if oid not in signatures:
                 signatures[oid] = deposition_digest(view), hashlib.sha256(view.width).digest()
             sig = (oid, *signatures[oid], pose, shift)
-            rkey = sig, hashlib.sha256(view.time).digest()
-            if stock is not None and not quality_only and oid in stock.get("sections", {}):
+            # Quality depends on geometry, widths, layers and features (all in sig's
+            # deposition digest) plus seam count -- never on timing.
+            qkey = (*sig, len(getattr(view, "seam_x", ())))
+            if stock is not None and oid in stock.get("sections", {}):
                 sections_by_geom[sig] = stock["sections"][oid]
-            need_sections = sig not in sections_by_geom and not (quality_only or defer_sections)
-            need_quality = rkey not in quality_by_replay and sig not in stock_cls
+            need_sections = sig not in sections_by_geom
+            need_quality = qkey not in quality_by_replay
             future = (pool.submit(_placement_measurement, view, cases.get(oid, ()), pose, shift,
                                   depth, need_sections, need_quality)
                       if pool is not None and (need_sections or need_quality) else None)
-            prepared.append((oid, view, pose, shift, sig, rkey, future))
-        for oid, view, pose, shift, sig, rkey, future in prepared:
+            prepared.append((oid, view, pose, shift, sig, qkey, future))
+        for oid, view, pose, shift, sig, qkey, future in prepared:
             if future is not None:
-                sections, measured, cls = future.result()
+                sections, measured = future.result()
                 if sections is not None:
                     sections_by_geom[sig] = sections
                 if measured is not None:
-                    quality_by_replay[rkey] = measured
-                    stock_cls[sig] = measured, cls
-            if sig not in sections_by_geom and not defer_sections:
-                sections_by_geom[sig] = () if quality_only else section_proxies(view, cases[oid], pose, shift)
+                    quality_by_replay[qkey] = measured
+            if sig not in sections_by_geom:
+                sections_by_geom[sig] = section_proxies(view, cases[oid], pose, shift)
             sections = sections_by_geom.get(sig)
-            if stock is not None and not quality_only:
+            if stock is not None:
                 stock.setdefault("sections", {})[oid] = sections
-            if rkey not in quality_by_replay:
-                if sig in stock_cls:
-                    quality_by_replay[rkey] = retime_quality(*stock_cls[sig], view.time)
-                else:
-                    cls = {}
-                    measured = measure(view, shell_depth_mm=depth, classification=cls)
-                    stock_cls[sig] = measured, cls
-                    quality_by_replay[rkey] = measured
-            result[oid] = sections, quality_by_replay[rkey], view, (shift[:2] if translated else offset[:2]), sig
+            if qkey not in quality_by_replay:
+                quality_by_replay[qkey] = measure(view, shell_depth_mm=depth)
+            result[oid] = sections, quality_by_replay[qkey], view, offset[:2], sig
         return result
 
     reference = measurements(project, baseline, stock=stock if baseline_memo is not None else None)
-    if not measure_only and not quality_only and (bad := next((o for o, (vs, *_) in reference.items() if not any(_pos_finite(v) for v in vs)), None)):
-        raise ValueError(f"no comparable baseline for placement {bad}")
 
-    def compare(state, gcode, rotation=None, target=None, *, capacity_only=False, minimum_quality=None):
-        defer_sections = not quality_only and (minimum_quality is not None or not measure_only)
+    def compare(state, gcode, rotation=None, target=None):
         records, worst, failures = {}, [], []
         pieces = (reference if state is project and gcode is baseline and rotation is None
-                  else measurements(state, gcode, rotation, target, capacity_only=capacity_only, defer_sections=defer_sections))
-        if pieces is None:
-            return {"deposited_capacity_pct": None}
+                  else measurements(state, gcode, rotation, target))
         quality_evidence = {}
         for oid, (_, quality, view, offset, sig) in pieces.items():
             _, base_q, stock_view, stock_offset, stock_sig = reference[oid]
-            check_bottom = (verify_mesh or diagnose_bottom) and rotation is None and minimums[oid]["bottom"] > 0
+            check_bottom = rotation is None and minimums[oid]["bottom"] > 0
             failure = shell_regression({"top": base_q.get("top")} if check_bottom else base_q, quality, minimums[oid])
             defect = None
             if check_bottom and sig != stock_sig:
@@ -469,29 +344,15 @@ def comparison(project, input_sha, plate, baseline, depth, *, quality_only=False
             hard_failure = failure or air_failure or (None if rated else "no comparable quality score")
             if rejection := hard_failure or (defect and defect["message"]):
                 failures.append(f"placement {oid}: {rejection}")
-            if not measure_only and (rejection or (not (quality_only or capacity_only) and rated["worst"] < quality_floor)):
-                raise ValueError(failures[-1] if rejection else f"placement {oid}: below quality floor {quality_floor:g}")
             worst.append(rated["worst"] if rated else None)
-            if quality_only:
-                records[oid] = worst[-1]; continue
             quality_evidence[oid] = worst[-1], defect, hard_failure, air_failure
         worst = min(worst) if worst and None not in worst else None
-        if minimum_quality is not None:
-            if failures:
-                raise ValueError("; ".join(failures))
-            if worst is None or not math.isfinite(worst) or worst < minimum_quality:
-                raise ValueError("per-placement quality below goal floor or unknown")
-        pool = cpu_pool.get()
-        pending = {oid: pool.submit(section_proxies, view, cases[oid], *sig[-2:])
-                   for oid, (sections, _, view, _, sig) in pieces.items()
-                   if defer_sections and pool is not None and sections is None}
         for oid, (rating, defect, hard_failure, air_failure) in quality_evidence.items():
             sections, quality, view, _, sig = pieces[oid]
             before, base_q = reference[oid][:2]
             if sections is None:
-                sections = sections_by_geom[sig] = (pending[oid].result() if oid in pending
-                                                    else section_proxies(view, cases[oid], *sig[-2:]))
-            ratios = capacity_ratios(oid, before, sections, None if measure_only or capacity_only else capacity_floor)
+                sections = sections_by_geom[sig] = section_proxies(view, cases[oid], *sig[-2:])
+            ratios = capacity_ratios(oid, before, sections, None)
             missing = [i for i, (s, r) in enumerate(zip(before, ratios)) if s is not None and s > 0 and r is None]
             ratio = None if missing else min((r for r in ratios if r is not None), default=None)
             records[oid] = dict(
@@ -502,73 +363,28 @@ def comparison(project, input_sha, plate, baseline, depth, *, quality_only=False
                 shell_coverage={f: {"baseline": base_q.get(f), "candidate": quality.get(f)} for f in ("top", "bottom")},
                 quality_rejection=hard_failure, air_regression=air_failure,
             )
-            if measure_only:
-                first_layers, volume, seconds = {}, {}, {}
-                for i, layer in enumerate(view.layer):
-                    role = view.features[view.feat[i]]
-                    volume[role] = volume.get(role, 0.0) + view.volume[i]
-                    seconds[role] = seconds.get(role, 0.0) + view.time[i]
-                    if role in PART and (layer in first_layers or len(first_layers) < 4):
-                        first_layers[layer] = first_layers.get(layer, 0.0) + view.time[i]
-                records[oid].update(deposited_volume_mm3=volume, deposition_s=sum(seconds.values()),
-                                    deposition_s_by_feature=seconds, deposition_sha256=sig[1],
-                                    bottom_layer_s=sum(first_layers.values()) / max(len(first_layers), 1))
-        if quality_only:
-            result = dict(quality_worst=worst, balanced_piece_quality=records, piece_quality_rejections=failures)
-        else:
-            unknown = [oid for oid, row in records.items() if row["weakest_capacity_ratio"] is None]
-            limiting = None if unknown else min(records, key=lambda oid: records[oid]["weakest_capacity_ratio"])
-            ratio = None if limiting is None else records[limiting]["weakest_capacity_ratio"]
-            result = dict(deposited_capacity_pct=None if ratio is None else 100 * ratio, quality_worst=worst,
-                          deposited_capacity=dict(by_object=records, limiting_object=limiting,
-                                                  unknown_placements=unknown, weakest_capacity_ratio=ratio),
-                          piece_quality_rejections=failures)
-        if verify_mesh and not (defer_baseline_geometry and state is project and gcode is baseline):
-            from .geometry_checks import check_geometry
-            evidence = (geometry_check or check_geometry)(state, plate, gcode)
-            closed = evidence.get("closed_sections_by_object", {})
-            if set(closed) != set(records) or not all(closed.values()):
-                raise ValueError("missing closed mesh sections for one or more placements" if set(closed) != set(records)
-                                 else "one or more placements lack a closed mesh section")
-            result["piece_geometry"] = evidence
-        if measure_only:
-            gcode.placement_road_spans = {oid: piece[2].source_spans for oid, piece in pieces.items()}
+            first_layers, volume, seconds = {}, {}, {}
+            for i, layer in enumerate(view.layer):
+                role = view.features[view.feat[i]]
+                volume[role] = volume.get(role, 0.0) + view.volume[i]
+                seconds[role] = seconds.get(role, 0.0) + view.time[i]
+                if role in PART and (layer in first_layers or len(first_layers) < 4):
+                    first_layers[layer] = first_layers.get(layer, 0.0) + view.time[i]
+            records[oid].update(deposited_volume_mm3=volume, deposition_s=sum(seconds.values()),
+                                deposition_s_by_feature=seconds, deposition_sha256=sig[1],
+                                bottom_layer_s=sum(first_layers.values()) / max(len(first_layers), 1))
+        unknown = [oid for oid, row in records.items() if row["weakest_capacity_ratio"] is None]
+        limiting = None if unknown else min(records, key=lambda oid: records[oid]["weakest_capacity_ratio"])
+        ratio = None if limiting is None else records[limiting]["weakest_capacity_ratio"]
+        result = dict(deposited_capacity_pct=None if ratio is None else 100 * ratio, quality_worst=worst,
+                      deposited_capacity=dict(by_object=records, limiting_object=limiting,
+                                              unknown_placements=unknown, weakest_capacity_ratio=ratio),
+                      piece_quality_rejections=failures)
+        gcode.placement_road_spans = {oid: piece[2].source_spans for oid, piece in pieces.items()}
         return result
 
-    return compare, None if quality_only or defer_baseline else compare(project, baseline)
+    return compare, None
 
 
-def rank_pieces(candidates, *, require_stock_gain=True):
-    """Rank comparable placements weakest first, normally requiring a stock gain."""
-    pool = [(c, sorted(ratios)) for c in candidates
-            if (ratios := [p.get("weakest_capacity_ratio")
-                           for p in ((c.get("deposited_capacity") or {}).get("by_object") or {}).values()])
-            and all(_pos_finite(r) for r in ratios)
-            and (not require_stock_gain or (min(ratios) >= 1 and max(ratios) > 1.005))]
-    if not pool:
-        return None
-    for i in range(min(len(r) for _, r in pool)):
-        best = max(r[i] for _, r in pool)
-        pool = [(c, r) for c, r in pool if r[i] >= best - 0.005]
-    return min((c for c, _ in pool), key=lambda c: (c["time_s"], c["grams"], c["effective_recipe_sha256"]))
 
 
-def verify_pieces(candidates, stock, available_slots, verify):
-    # Leave a slice for stock if the next winner fails verification.
-    remaining, failures = list(candidates), []
-    while available_slots() > 0:
-        winner = rank_pieces(remaining)
-        if winner is None or (failures and available_slots() <= 1):
-            staged = verify(stock)
-            staged[1]["stock_retained_reason"] = "; ".join(failures) or "no qualifying modeled capacity gain"
-            print("  Strong stock retained.")
-            return staged
-        remaining = [c for c in remaining if c is not winner]
-        try:
-            staged = verify(winner)
-            if failures:
-                staged[1]["strong_fresh_rejections"] = failures
-            return staged
-        except (ValueError, RuntimeError, OSError) as exc:
-            failures.append(str(exc))
-    raise ValueError("no multi-piece Strong result passed fresh verification")

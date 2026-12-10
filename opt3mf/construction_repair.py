@@ -28,82 +28,8 @@ def editable_placements(project, plate, *, protected=None):
             if oid in unique and oid in indices and indices[oid] not in protected}
 
 
-def local_fast_trials(project, parent, plate, evidence, tolerance_s, caps=None):
-    # Whole-plate time would overstate the savings from changing one object.
-    from .search import bead_area, joint_wall_speed
-
-    caps = caps or {}
-    pieces = (evidence.get("deposited_capacity") or {}).get("by_object", {})
-    eligible = editable_placements(project, plate)
-    variants = (
-        ("Internal solid infill", {"internal_solid_infill_line_width": "0.48"}),
-        ("Inner wall", {"wall_loops": "3", "inner_wall_line_width": "0.70"}),
-        ("Inner wall", {"wall_loops": "3", "inner_wall_line_width": "0.50"}),
-        ("Inner wall", {"wall_loops": "3", "inner_wall_line_width": "0.60"}),
-        ("Inner wall", {"wall_loops": "2", "inner_wall_line_width": "0.60"}),
-    )
-    for feature, settings in variants:
-        choices = []
-        for oid in eligible & pieces.keys():
-            if any(key in project.object_overrides(oid) for key in settings):
-                continue
-            seconds = pieces[oid].get("deposition_s_by_feature", {}).get(feature, 0)
-            if seconds <= tolerance_s:
-                continue
-            if any(not parent.has_key(key) for key in settings):
-                continue
-            if all(parent.get_effective(key, oid) == value for key, value in settings.items()):
-                continue
-            if ("wall_loops" in settings
-                    and _first(parent.settings_snapshot(oid), "wall_loops") <= int(settings["wall_loops"])):
-                continue
-            choices.append((-seconds, oid))
-        for _, oid in sorted(choices):
-            proposal = dict(settings)
-            original = {key: Project._setting_text(value)
-                        for key, value in project.settings_snapshot(oid).items()}
-            current = {key: Project._setting_text(value)
-                       for key, value in parent.settings_snapshot(oid).items()}
-            try:
-                if "inner_wall_line_width" in proposal:
-                    speed = joint_wall_speed(original, proposal, caps)
-                    if speed is None:
-                        continue
-                    proposal["inner_wall_speed"] = f"{min(float(speed), float(current['inner_wall_speed'])):g}"
-                elif "internal_solid_infill_line_width" in proposal:
-                    height = float(current["layer_height"])
-                    old_height = float(original["layer_height"])
-                    old_width = float(original.get("internal_solid_infill_line_width") or original["line_width"])
-                    old_speed = float(original["internal_solid_infill_speed"])
-                    cap = min(float(original["filament_max_volumetric_speed"]),
-                              caps.get("filament_max_volumetric_speed", math.inf),
-                              old_speed * bead_area(old_width, old_height))
-                    speed = min(float(current["internal_solid_infill_speed"]),
-                                math.floor(cap / bead_area(float(proposal["internal_solid_infill_line_width"]), height)))
-                    if speed <= 0:
-                        continue
-                    proposal["internal_solid_infill_speed"] = f"{speed:g}"
-            except (KeyError, TypeError, ValueError, ZeroDivisionError):
-                continue
-            if any(key in project.object_overrides(oid) and parent.get_effective(key, oid) != value
-                   for key, value in proposal.items()):
-                continue
-            changes = [Change(key, value, oid) for key, value in proposal.items()
-                       if parent.get_effective(key, oid) != value]
-            if changes:
-                yield oid, changes
-                break
 
 
-def unchanged_placements(parent, candidate, target, protected=None):
-    before = (parent.get("deposited_capacity") or {}).get("by_object", {})
-    after = (candidate.get("deposited_capacity") or {}).get("by_object", {})
-    checked = set(before) - {target} if protected is None else set(protected)
-    return len(before) >= 2 and target in before and before.keys() == after.keys() and checked <= before.keys() and all(
-        before[oid].get("deposition_sha256")
-        and before[oid]["deposition_sha256"] == after[oid].get("deposition_sha256")
-        for oid in checked if oid != target
-    )
 
 
 def local_trial(project, stock, measured, targets, tried, identity):
@@ -242,19 +168,29 @@ def repair_cost(row, repair):
     return cost
 
 
-def best_repair(project, plate, rows, floor, incumbent, tolerance_s, *,
-                time_key, prior_fn, signature_fn, tried, parent_fn=None):
+def best_repair(project, plate, rows, *, prior_fn, parent_fn, signature_fn, tried):
     best = None
     for row in rows:
-        base_time = row.get(time_key)
-        if base_time is None or base_time + tolerance_s >= incumbent:
+        base_time = row.get("replay_s")
+        if base_time is None:
             continue
-        parent = parent_fn(row) if parent_fn is not None else None
-        for fix in proposals(project, plate, row, floor, parent=parent, prior=prior_fn(row)):
+        parent = parent_fn(row)
+        for fix in proposals(project, plate, row, 0, parent=parent, prior=prior_fn(row)):
             sig = signature_fn(row, fix)
             if sig in tried:
                 continue
             expected = base_time + repair_cost(row, fix)
-            if expected + tolerance_s < incumbent and (best is None or expected < best[0]):
+            if best is None or expected < best[0]:
                 best = (expected, row, fix, sig)
     return best
+
+
+def unchanged_placements(parent, candidate, target, protected=None):
+    before = (parent.get("deposited_capacity") or {}).get("by_object", {})
+    after = (candidate.get("deposited_capacity") or {}).get("by_object", {})
+    checked = set(before) - {target} if protected is None else set(protected)
+    return len(before) >= 2 and target in before and before.keys() == after.keys() and checked <= before.keys() and all(
+        before[oid].get("deposition_sha256")
+        and before[oid]["deposition_sha256"] == after[oid].get("deposition_sha256")
+        for oid in checked if oid != target
+    )

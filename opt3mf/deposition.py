@@ -75,55 +75,8 @@ def checked_road_metrics(result, a, env):
     return volumes, lengths, widths, effective_widths, bounds, above, peak
 
 
-def over_limit_roads(analysis, limit, *, stock=False):
-    """Count deposited roads whose commanded flow exceeds the limit."""
-    roads = Counter()
-    for i, feature in enumerate(analysis.feat):
-        role = analysis.features[feature]
-        if role not in BUILD or analysis.flow[i] <= limit * 1.001:
-            continue
-        if role not in PART:
-            if stock:
-                continue
-            raise ValueError("non-part commanded deposition exceeds Fast process flow limit")
-        roads[(role, analysis.x0[i], analysis.y0[i], analysis.x1[i], analysis.y1[i],
-               *road_z(analysis, i), analysis.volume[i], analysis.speed[i], analysis.flow[i])] += 1
-    return roads
 
 
-def distribute(groups, roads, fan):
-    """Execute ordered (start, stroke) roads across slots with the original dose in each.
-
-    Native progress, retraction and conditional firmware commands between slots keep
-    their XYZ/E origins, including when the printer's absolute E origin is unknown.
-    """
-    roads = iter(roads)
-    road = next(roads, None)
-    regions = []
-    for group in groups:
-        remaining = sum(m.end[3] - m.start[3] for m in group)
-        pos, strokes = group[0].start[:3], []
-        while remaining > 1e-9:
-            if road is None:
-                raise ValueError("scheduled path falls short of the native filament dose")
-            start, stroke = road
-            if not math.isfinite(stroke.filament) or stroke.filament <= 0:
-                raise ValueError("invalid scheduled extrusion")
-            if math.dist(pos, start) > 1e-6:
-                strokes.append(Stroke(start, 0, 100, group[0].height))
-            dose = min(remaining, stroke.filament)
-            f = dose / stroke.filament
-            pos = tuple(p + (q - p) * f for p, q in zip(start, stroke.xyz))
-            strokes.append(replace(stroke, xyz=pos, filament=dose))
-            remaining -= dose
-            rest = stroke.filament - dose
-            road = (pos, replace(stroke, filament=rest)) if rest > 1e-9 else next(roads, None)
-        if math.dist(pos, group[-1].end[:3]) > 1e-6:
-            strokes.append(Stroke(group[-1].end[:3], 0, 100, group[-1].height))
-        regions.append(Region(group, tuple(strokes), fan))
-    if road is not None:
-        raise ValueError("scheduled path exceeds the native filament dose")
-    return tuple(regions)
 
 
 def runs(moves, lines):
@@ -528,7 +481,7 @@ def replay_variant(data, space, variant, path, model):
     raw, changes = apply(data, variant, space)
     path.write_bytes(raw)
     clock, sequence = WallTrace(), []
-    a = analyze(path, track_deposition=True, wall_trace=clock, path_trace=sequence)
+    a = analyze(path, wall_trace=clock, path_trace=sequence)
     verify_replay(space.trace, sequence, changes["line_ranges"], variant, a.config)
     final = inner_walls.update_estimates(raw, a, clock)
     final, measured = sliced_package.replacement_material(final, space.source, a, model, changes["filament_delta_mm"])

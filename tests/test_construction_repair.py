@@ -8,10 +8,9 @@ def test_repair_requires_a_unique_placement_and_preserves_sibling(tmp_path, monk
 
     import pytest
     from tests.placement_fixture import native_asymmetric
-    from opt3mf import geometry, optimize, piece_capacity, slicer
+    from opt3mf import construction_repair, geometry, piece_capacity, slicer
     from opt3mf.gcode import analyze
     from opt3mf.project import Change, PLAIN_MODEL, Project
-    from types import SimpleNamespace
 
     monkeypatch.setattr(slicer, "SLICES_DIR", tmp_path / "slices")
     project = Project(native_asymmetric(tmp_path))
@@ -23,27 +22,17 @@ def test_repair_requires_a_unique_placement_and_preserves_sibling(tmp_path, monk
     build = scene.find("{*}build")
     build.append(deepcopy(next(item for item in build if item.get("objectid") == target)))
     repeated = Project(project.path, data=project.repack({PLAIN_MODEL: ET.tostring(scene)}))
-    with pytest.raises(optimize._RepairRejected, match="cannot edit"):
-        optimize._candidate_project(repeated, 1, [], repair)
+    with pytest.raises(ValueError, match="cannot edit"):
+        construction_repair.apply(repeated, 1, repair)
     with pytest.raises(ValueError, match="cannot remove print-wide"):
-        optimize._candidate_project(project, 1, [Change("wall_loops", None)], repair)
+        project.with_settings([Change("wall_loops", None)], 1)
 
     changes = [Change("inner_wall_speed", "123", target)]
     edited = Project(project.path, data=project.repack_changes(changes, strip_plate=1))
-    assert optimize._candidate_project(project, 1, []) is project
-    assert optimize._candidate_project(project, 1, changes).data == edited.data
-    for settings, parent in (([], project), (changes, edited)):
-        built = optimize._candidate_project(project, 1, settings, repair)
-        assert built.data == construction_repair.apply(parent, 1, repair).data
-        winner = dict(project=project, changes=settings, construction_repair=repair,
-                      result=SimpleNamespace(sha256=built.sha256))
-        assert optimize._checked_project(winner, 1).data == built.data
-        winner["result"].sha256 = project.sha256
-        with pytest.raises(RuntimeError, match="differ from the measured candidate"):
-            optimize._checked_project(winner, 1)
+    assert project.with_settings(changes, 1).data == edited.data
 
     path = tmp_path / "repaired.3mf"
-    path.write_bytes(optimize._candidate_project(project, 1, [], repair).data)
+    path.write_bytes(construction_repair.apply(project, 1, repair).data)
     repaired = Project(path)
     assert repaired.get_effective("bottom_shell_layers", target) == "6"
     assert repaired.object_overrides(sibling) == project.object_overrides(sibling)
@@ -60,9 +49,7 @@ def test_repair_requires_a_unique_placement_and_preserves_sibling(tmp_path, monk
         folder.mkdir()
         result = slicer.slice_file(state.path, 1, use_cache=False, gcode_dir=folder)
         if state is repaired:
-            rebuilt = optimize._checked_project(
-                dict(project=project, changes=[], construction_repair=repair, result=result), 1)
-            assert rebuilt.data == state.path.read_bytes()
+            assert construction_repair.apply(project, 1, repair).data == state.path.read_bytes()
         g = analyze(result.gcode_path)
         meshes = piece_capacity.placements(state, 1)
         groups = piece_capacity.split_roads(g, {oid: geometry.compute_footprint(m) for oid, m in meshes.items()},
