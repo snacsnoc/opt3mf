@@ -53,46 +53,12 @@ def _source_fingerprint():
                            if p.suffix in {".py", ".cpp", ".c", ".so", ".pyd"}))
 
 
-def _catalog_value(setting, limit, diagnostics, tolerance, *, reverse=False):
+def _catalog_value(setting, limit, diagnostics, tolerance):
     from .search import A1_MINI_CATALOG, recoverable_seconds
 
     knob = next(k for k in A1_MINI_CATALOG if k["key"] == setting)
-    values = reversed(knob["values"]) if reverse else knob["values"]
-    return next((v for v in values if float(v) <= limit
+    return next((v for v in reversed(knob["values"]) if float(v) <= limit
                  and recoverable_seconds(knob, v, diagnostics) > tolerance), None)
-
-
-def bridge_speed_probe(baseline, speed_limit, tolerance):
-    feature = baseline.feature_motion.get("Bridge", {})
-    diagnostics = {"config": baseline.config, "feature_s": {"Bridge": feature.get("extrusion_s", 0)},
-                   "bottlenecks": baseline.feature_motion}
-    value = _catalog_value("bridge_speed", speed_limit, diagnostics, tolerance)
-    return {"settings": {"bridge_speed": value}} if value is not None else None
-
-
-def motion_probes(baseline, speed_limit, pinned, tolerance, bridge):
-    from .search import A1_MINI_CATALOG, native_motion_catalog, recoverable_seconds
-
-    diagnostics = {"config": baseline.config, "bottlenecks": baseline.feature_motion}
-    probes, infill, infill_gain = [], {}, 0.
-    for knob in native_motion_catalog(A1_MINI_CATALOG, baseline.config, pinned, speed_limit):
-        key = knob["key"]
-        if key == "bridge_speed" and bridge:
-            probes.append((recoverable_seconds(knob, bridge["settings"][key], diagnostics), "bridge speed", bridge))
-        if "speed_ceiling" not in knob:
-            continue
-        options = [(recoverable_seconds(knob, v, diagnostics), v) for v in knob["values"]]
-        gain, value = max(options, key=lambda item: item[0], default=(0, None))
-        if gain <= tolerance:
-            continue
-        if key == "inner_wall_speed":
-            probes.append((gain, "inner wall speed", {"settings": {key: value}}))
-        else:
-            infill[key] = value
-            infill_gain += gain
-    if infill:
-        probes.append((infill_gain, "interior speed", {"settings": infill}))
-    return sorted(probes, key=lambda item: -item[0])
 
 
 def _covered_opening_trials(control_geometry, families, orientation_coverage, config, *, initial_poses):
@@ -136,7 +102,7 @@ def _opening_recovery_trial(yaw, history, tried, config, env, tolerance):
     motion, tol = parent["feature_motion"], max(tolerance, parent.get("tolerance_s", 0))
     diagnostics = {"config": config, "bottlenecks": motion}
     pair = {k: v for k, limit in (("bridge_speed", env["speed"]), ("outer_wall_acceleration", env["acceleration"]))
-            if (v := _catalog_value(k, limit, diagnostics, tol, reverse=True)) is not None}
+            if (v := _catalog_value(k, limit, diagnostics, tol)) is not None}
     raster = next(raster_trials(motion, tol), None)
     width, stock_width, speed = 1.5 * _first(config, "nozzle_diameter"), _first(config, "inner_wall_line_width"), _first(config, "inner_wall_speed")
     wall = ({"inner_wall_line_width": f"{width:g}", "inner_wall_speed": str(round(min(speed * stock_width / width, env["speed"])))}
@@ -170,7 +136,7 @@ def seeds(control, env, rotations, can_change_global):
                           layer_height=round(h, 3), sparse_infill_pattern="gyroid" if walls == 2 else "cubic",
                           sparse_infill_density="12%" if walls == 2 else "28%", infill_direction=0,
                           wall_generator="classic", top_shell_layers=3, bottom_shell_layers=2,
-                          inner_wall_speed=round(env["speed"] * 0.75), enable_support=0)
+                          inner_wall_speed=round(env["speed"] * 0.75))
     yield from (("orientation", {"pose": i}) for i in range(len(rotations)))
     yield from (("regional layers", {"region": mode}) for mode in ("adaptive", "reinforce"))
     # Try patterns and angles at stock density to isolate their effect.
@@ -204,7 +170,7 @@ def seeds(control, env, rotations, can_change_global):
         k = knob["key"]
         if k not in extra or k not in cfg or (knob["scope"] == "print-wide" and not can_change_global):
             continue
-        for value in reversed(list(dict.fromkeys([*relative.get(k, ()), *knob["values"]]))):
+        for value in dict.fromkeys((*reversed(relative.get(k, ())), *reversed(knob["values"]))):
             if (k.endswith("_speed") and float(value) > env["speed"]) or (k.endswith("_acceleration") and float(value) > env["acceleration"]):
                 continue
             opts = {k: value, **({"enable_support": "1"} if k.startswith("support_") else {}),
@@ -253,7 +219,7 @@ def combine(a, b, *, replace=False):
     return out if out != a else None
 
 
-def measured_gain_pair(parents, control, tried, *, incumbent=None):
+def measured_gain_pair(parents, control, tried, *, incumbent):
     """Combine measured gains whose parent settings are present in the recipe."""
 
     def edits(recipe):
@@ -268,7 +234,9 @@ def measured_gain_pair(parents, control, tried, *, incumbent=None):
     references = [(control, {}), *((row, edits(row["recipe"])) for row in rows)]
     by_sha = {row["sha256"]: (row, settings) for row, settings in references}
     gains = []
-    construction = _construction_key(incumbent["recipe"]) if incumbent is not None else None
+    winner = incumbent["recipe"]
+    winner_settings = edits(winner)
+    construction = _construction_key(winner)
     for row, settings in references[1:]:
         parent_sha = row.get("construction_search", {}).get("parent_sha256") or row.get("search_parent_sha256")
         # Prefer the recorded parent, otherwise compare the closest measured subset.
@@ -280,7 +248,7 @@ def measured_gain_pair(parents, control, tried, *, incumbent=None):
                 key=lambda ref: len(ref[1]), default=(None, {}))
         if (parent is None or parent.get("geometry_feasible") is False
                 or parent.get("machine_feasible") is False
-                or not parent_settings.keys() <= settings.keys()):
+                or not parent_settings.keys() <= settings.keys() or not parent_settings.items() <= winner_settings.items()):
             continue
         changed = {k: v for k, v in settings.items()
                    if k not in parent_settings or parent_settings[k] != v}
@@ -293,33 +261,27 @@ def measured_gain_pair(parents, control, tried, *, incumbent=None):
                 target[name] = value
             motion = None
             same_limits = all(row.get(k) == parent.get(k) for k in ("support_top_z_distance", "configured_flow"))
-            if incumbent is not None and same_limits:
-                merged = combine(incumbent["recipe"], recipe, replace=True)
+            if same_limits:
+                merged = combine(winner, recipe, replace=True)
                 if merged and _construction_key(merged) == construction:
                     motion = merged
             same_paths = row.get("deposition_sha256") is not None and row["deposition_sha256"] == parent.get("deposition_sha256")
-            gains.append((gain, parent_settings, recipe, same_limits and (same_paths or motion is not None), motion))
+            gains.append((gain, recipe, same_limits and (same_paths or motion is not None), motion))
     gains.sort(key=lambda item: -item[0])
-    leaders = references[1:] if incumbent is None else [(incumbent, edits(incumbent["recipe"]))]
-    for leader, leader_settings in leaders:
-        if incumbent is None and not _productive_trial(leader, control):
-            continue
-        compatible = [(recipe, preferred, motion) for _, before, recipe, preferred, motion in gains
-                      if before.items() <= leader_settings.items()]
-        for preserve in ((True, False) if incumbent is not None else (False,)):
-            joint = leader["recipe"]
-            for recipe, preferred, _ in compatible:
-                if (not preserve or preferred) and (combined := combine(joint, recipe)):
-                    joint = combined
-            if joint != leader["recipe"] and key(joint) not in tried:
-                return joint, leader
-            if preserve:
-                for _, _, motion in compatible:
-                    if motion and key(motion) not in tried:
-                        return motion, leader
-        for recipe, _, _ in compatible:
-            if (joint := combine(leader["recipe"], recipe, replace=incumbent is not None)) and key(joint) not in tried:
-                return joint, leader
+    for preserve in (True, False):
+        joint = winner
+        for _, recipe, preferred, _ in gains:
+            if (not preserve or preferred) and (combined := combine(joint, recipe)):
+                joint = combined
+        if joint != winner and key(joint) not in tried:
+            return joint
+        if preserve:
+            for _, _, _, motion in gains:
+                if motion and key(motion) not in tried:
+                    return motion
+    for _, recipe, _, _ in gains:
+        if (joint := combine(winner, recipe, replace=True)) and key(joint) not in tried:
+            return joint
 
 
 def geometry_failure_site(message, kind, evidence=None):
@@ -350,13 +312,12 @@ def _absent_motion_feature(recipe, reference, config):
 def _unsupported_flow(row, env, control):
     replay = row.get("peak_replay_flow_by_tool", {})
     uncertain = row.get("uncertain_motion_flow_by_tool", {})
-    stock = {tool: peak for tool, peak in control.get("peak_replay_flow_by_tool", {}).items()
-             if tool not in control.get("uncertain_motion_flow_by_tool", {})}
+    stock = control.get("resolved_replay_flow_by_tool", {})
     if env.get("multi_filament"):
         for tool, peak in row["peak_commanded_flow_by_tool"].items():
             nominal = _tool_setting(env, "filament_max_volumetric_speed", int(tool), 0)
             supported = max(nominal, stock.get(tool, 0))
-            if max(replay.get(tool, peak), uncertain.get(tool, 0)) > supported * 1.001:
+            if max(replay.get(tool, peak), uncertain.get(tool, 0)) > supported * (1.002 if supported > nominal else 1.001):
                 return f"tool {tool} flow exceeds stock replay or nominal flow ({supported:g} mm3/s)"
         return None
     supported = max((cap for cap in (env["nominal_flow"], *stock.values())
@@ -612,12 +573,11 @@ def _construction_key(recipe):
     return key(base)
 
 
-def _stock_motion_fallback(rows, control, incumbent, tried, goal="yolo"):
+def _stock_motion_fallback(rows, control, incumbent, goal="yolo"):
     # Search scores use slicer time and verified scores use replay time.
     stock = _construction_key(control["recipe"])
     incumbent_score = _publication_rank(control, incumbent, goal)["score"]
-    return min((r for r in rows if r["sha256"] not in tried
-                and _publication_rank(control, r, goal)["score"] > incumbent_score
+    return min((r for r in rows if _publication_rank(control, r, goal)["score"] > incumbent_score
                 and r.get("geometry_feasible") and not _bridge_start_regression(control, r)
                 and _construction_key(r["recipe"]) == stock),
                key=lambda r: (-_publication_rank(control, r, goal)["score"], r["grams"], r["sha256"]),
@@ -709,7 +669,7 @@ def _goal_floor_issue(control, fresh, goal):
         return "lost capacity evidence"
     if ratio is not None and ratio * 100 < floors["capacity_pct"][1]:
         return f"capacity {ratio * 100:.1f}% below {goal} floor {floors['capacity_pct'][1]}%"
-    if goal == "fast" and fresh.get("grams", 0) > control.get("grams", math.inf):
+    if goal == "fast" and fresh.get("grams", 0) > control.get("grams", math.inf) * 1.000001:
         return "filament increased beyond stock"
     return None
 
@@ -997,7 +957,6 @@ def run_search(
     printable = None
     winner_record = None
 
-
     def slice_one(state, fresh):
         if used >= budget:
             raise ValueError("optimization budget exhausted")
@@ -1018,13 +977,13 @@ def run_search(
     history = []
     density_digits = slicer.sparse_density_digits(result.version)
     # Publication uses the original control slice. Collect its replay evidence once.
-    control_trace = WallTrace() if not (orca or printable) else None
+    control_trace = None if orca else WallTrace()
     baseline = analyze(result.gcode_path, wall_trace=control_trace)
     env = envelope(baseline.config, machine)
     env["filament_max_volumetric_speed"] = baseline.config.get("filament_max_volumetric_speed", "")
     env["multi_filament"] = len(info["filaments"]) > 1 or len(result.filament_g) > 1
     control_warning = result.warning
-    model_ids, pose_offsets = {}, {}
+    pose_offsets = {}
     baseline_openings = []
 
     def geometry_verdict(state, analysis, fingerprint):
@@ -1044,7 +1003,7 @@ def run_search(
                           input_sha=input_sha, plate=plate, cases=cases, single=single, env=env,
                           rotations=rotations, mesh=selected_mesh, components=components,
                           baseline_openings=baseline_openings)
-    local_cache = dict(project=project, baseline=baseline, offsets=pose_offsets, sections={}, model_ids=model_ids,
+    local_cache = dict(project=project, baseline=baseline, offsets=pose_offsets, sections={}, model_ids={},
                        mesh={}, geometry={}, openings=baseline_openings, piece_compare=piece_compare, piece_error=piece_error)
 
     def assess(result, recipe, state, analysis, *, fingerprint=None):
@@ -1061,6 +1020,12 @@ def run_search(
     print("  Measuring control toolpath quality and objective metrics...", flush=True)
     control_measurements = assess(result, {}, project, baseline)
     control = dict(control_measurements)
+    resolved = {}
+    for (feature, tool), peak in baseline.replay_flow_by_feature_tool.items():
+        if (str(tool) in control["peak_replay_flow_by_tool"] and baseline.features[feature] in deposition.BUILD
+                and (feature, tool) not in baseline.uncertain_replay_flow):
+            resolved[str(tool)] = max(resolved.get(str(tool), 0), peak)
+    control["resolved_replay_flow_by_tool"] = resolved
     control.update(objective_rank(control, control, goal), family="original", recipe={}, sha256=project.sha256)
     print(f"{goal.upper()} control {control['replay_s']:.2f}s, {result.grams:.2f}g. Budget {budget} evaluations and verification slices.", flush=True)
     try:
@@ -1088,16 +1053,7 @@ def run_search(
     if experimental_paths and path_skip is None and not eligible:
         path_skip = "no editable placements on the selected plate"
     experimental_reserve = min(4, budget // 5) if experimental_paths and path_skip is None else 0
-    speed_probe = None
     _, _, protected = regions.existing_regions(project) if not locked else (None, None, set())
-    if not locked:
-        speed_probe = bridge_speed_probe(baseline, env["speed"], result.tolerance_s)
-        if speed_probe is not None:
-            indices = project.object_indices()
-            if any(indices.get(oid) is None or indices[oid] in protected
-                   or project.get_effective("bridge_speed", oid) != baseline.config.get("bridge_speed") for oid in eligible):
-                speed_probe = None
-    probe_family = "bridge speed"
     families = defaultdict(list)
     local_targets = set()
     if eligible and not locked:
@@ -1105,14 +1061,6 @@ def run_search(
                                      "solid_infill_mm3": baseline.extrusion_volume("Internal solid infill")},
                                     env, rotations, global_ok):
             families[family].append(recipe)
-        if not protected:
-            overrides = {k for oid in eligible for k in project.object_overrides(oid)}
-            probes = motion_probes(baseline, env["speed"], overrides, result.tolerance_s, speed_probe)
-            if probes:
-                _, probe_family, speed_probe = probes[0]
-            for _, family, recipe in probes:
-                if family != "bridge speed" or probe_family != "bridge speed":
-                    families[family].append(recipe)
         local_targets = construction_repair.editable_placements(project, plate, protected=protected)
         times = {oid: piece.get("deposition_s_by_feature", {}) for oid, piece in (_by_object(control) or {}).items()}
         if single:
@@ -1137,7 +1085,7 @@ def run_search(
         if (control_geometry.get("hole_intrusion") or control_geometry.get("opening_deviation_sections")
                 or control_geometry.get("baseline_opening_deviations")):
             families["hole clearance"].extend(compensation)
-    from .search import A1_MINI_CATALOG, FEATURE_MOTION_KEYS
+    from .search import A1_MINI_CATALOG, recoverable_seconds
 
     uniform_settings = {knob["key"] for knob in A1_MINI_CATALOG
                         if all(project.get_effective(knob["key"], oid) == baseline.config.get(knob["key"])
@@ -1156,7 +1104,37 @@ def run_search(
                 label = ", ".join((*settings, *placements))
                 families[f"{family} ({label})"] = group
     base_families = list(families.items())
-    seen, parents = {r.get("sha256") for r in [control, *history]}, []
+    finalist_reserve = min(6, max(1, budget // 4))
+    tight_budget = budget - experimental_reserve - finalist_reserve - 1 < len(families)
+    probes = []
+    if tight_budget:
+        catalog = {knob["key"]: knob for knob in A1_MINI_CATALOG}
+        feature_motion = baseline.bottlenecks(_first(baseline.config, "slow_down_layer_time"))
+        overhang_speed = max(_first(baseline.config, f"overhang_{band}_speed")
+                             for band in ("1_4", "2_4", "3_4", "4_4", "totally"))
+        # Studio can emit slowed overhang roads under the outer-wall role.
+        slow_walls = sum(t for f, s, t in zip(baseline.feat, baseline.speed, baseline.time)
+                         if s <= overhang_speed and baseline.features[f] == "Outer wall")
+        overhang = feature_motion.setdefault("Overhang wall", {})
+        overhang["extrusion_s"] = overhang.get("extrusion_s", 0) + slow_walls
+        diagnostics = {"config": baseline.config, "bottlenecks": feature_motion}
+        for family, recipes in base_families:
+            if not recipes or _construction_key(recipes[0]) != _construction_key({}):
+                continue
+            seconds = 0.
+            for name, value in recipes[0].get("settings", {}).items():
+                if name == "wipe_distance":
+                    if (old := _first(baseline.config, name)) > 0:
+                        seconds += baseline.moves_time.get(WIPE, 0) * max(0, 1 - float(value) / old)
+                    continue
+                knob = catalog.get(name) or {
+                    "key": name, "feature": name.removesuffix("_acceleration").replace("_", " ").capitalize(),
+                }
+                seconds += recoverable_seconds(knob, value, diagnostics, cruise_only=False)
+            if seconds > result.tolerance_s:
+                probes.append((seconds, family))
+        probes.sort(reverse=True)
+    seen, parents = {control["sha256"]}, []
 
     assessment_context = digest(key([
         project.sha256, plate, control_sha, cases, env, _source_fingerprint(),
@@ -1199,7 +1177,6 @@ def run_search(
                                          checksum=digest(key([measured, offset]).encode())), allow_nan=False)
         return measured, offset
 
-    measured_rows = {project.sha256: control}
     measured_hashes = {control_sha}
     measured_deposition = {(control.get("deposition_sha256"), control["replay_s"], control["grams"])}
 
@@ -1234,14 +1211,13 @@ def run_search(
         measured_hashes.add(sha)
         if feasible:
             measured_deposition.add((row.get("deposition_sha256"), row.get("replay_s"), row.get("grams")))
-            measured_rows[row["sha256"]] = row
             settings = row["recipe"].get("settings", {})
             if settings.get("enable_support") == "1" and (support := row.get("support_mm3")) is not None:
                 base = support_base(row["recipe"])
                 support_seen[base] = support_seen.get(base) or support
 
     def refine(row):
-        if row["recipe"].get("repair") or row["family"] == "bridge speed":
+        if row["recipe"].get("repair"):
             return
         if row["family"] == "infill raster":
             from .search import raster_density
@@ -1256,11 +1232,6 @@ def run_search(
         parents.append(row)
         parents.sort(key=lambda r: -r["score"])
 
-    for row in history:
-        record_search_feedback(row)
-        if "score" in row and row.get("geometry_feasible") is not False:
-            refine(row)
-    finalist_reserve = min(6, max(1, budget // 4))
     # Cover distinct build directions before process retuning. A yaw around
     # bed Z leaves the original mesh section normals unchanged.
     normals, orientation_coverage = [IDENTITY[2]], []
@@ -1280,20 +1251,16 @@ def run_search(
     if compensation:
         repair_families["hole clearance"] = compensation
 
-    failure_clusters = Counter((r["construction"], r["failure_feature"]) for r in history if "failure_feature" in r)
-    pose_clusters = Counter((r["recipe"].get("pose"), r["failure_feature"]) for r in history if "failure_feature" in r)
+    failure_clusters, pose_clusters = Counter(), Counter()
     redirects = []
     reservations = []
     def viable_parent(row):
         return publication_issue(row, bridge_regression=True) in (None, "unmeasured bridge starts")
 
-    def capacity_eligible(rows):
-        return _capacity_eligible(control, rows)
-
     def eligible_trials():
-        return capacity_eligible(history)
+        return _capacity_eligible(control, history)
 
-    viable = control.get("geometry_feasible") or any(viable_parent(row) for row in parents)
+    viable = control.get("geometry_feasible")
 
     def targeted_trials(tried):
         if not local_targets or not piece_compare or not _by_object(control):
@@ -1316,81 +1283,69 @@ def run_search(
     def by_sha(sha, default=control, *, require_replay=False):
         return next((r for r in [control, *history] if r.get("sha256") == sha and (not require_replay or "replay_s" in r)), default)
 
-    def find_geometry_repair(tried):
-        if not viable and (item := next((it for it in initial_orientations if key(it[1]) not in tried), None)):
-            return item, None
-        for (pose, feature), count in pose_clusters.most_common():
-            options = {name: [{**r, **({"pose": pose} if pose is not None else {})} for r in recipes]
-                       for name, recipes in repair_families.items()
-                       if name != "hole clearance" or feature.startswith(("opening", "HoleIntrusion"))}
-            if chosen := ((not viable and next((it for it in orientation_coverage if key(it[1]) not in tried), None))
-                          or _first_untried(options, tried)):
-                return chosen, dict(pose=pose, feature=feature, family=chosen[0], failure_count=count)
-        if control_geometry.get("hole_intrusion") and not any(r["family"] == "hole clearance" for r in eligible_trials()):
-            return _first_untried({"hole clearance": compensation}, tried), None
-        return None, None
-
-    def _first_untried(options, tried):
-        for family, recipes in options.items():
-            pool = recipes() if callable(recipes) else recipes
-            if recipe := next((r for r in pool if key(r) not in tried), None):
-                return family, recipe
-        return None
-
-    def choose_proposal(tried):
-        if not viable and (recovery := _opening_recovery_trial(
-                recovery_yaw, eligible_trials(), tried, baseline.config, env, result.tolerance_s)):
+    def geometry_repair(tried):
+        if opening := next((it for it in opening_trials or () if key(it[1]) not in tried), None):
+            family, recipe = opening
+            return {"family": family, "recipe": recipe}
+        if recovery := _opening_recovery_trial(
+                recovery_yaw, eligible_trials(), tried, baseline.config, env, result.tolerance_s):
             family, recipe, parent = recovery
             extra = {"serial": True}
             if parent is not None:
                 extra["construction_search"] = {"parent_sha256": parent["sha256"], "reason": "refinement of a pose that cleared the opening"}
             return {"family": family, "recipe": recipe, **extra}
-        found = find_geometry_repair(tried) if not viable else (None, None)
-        if found[0] is not None:
-            (family, recipe), redirect = found
-            return {"family": family, "recipe": recipe, "serial": True, "geometry_repair": redirect}
-        if speed_probe is not None and key(speed_probe) not in tried:
-            return {"family": probe_family, "recipe": speed_probe}
-        if targeted := next((p for p in targeted_trials(tried) if key(p["recipe"]) not in tried), None):
-            return targeted
-        measured = [row for row in parents if row["sha256"] in measured_rows]
-        if (pair := measured_gain_pair(measured, control, tried)) and not any(
-                row["family"] == "measured combination" and row.get("search_parent_sha256") == pair[1]["sha256"]
-                for row in chain(history, reservations)):
-            return {"family": "measured combination", "recipe": pair[0],
-                    "search_parent_sha256": pair[1]["sha256"]}
-        # Pose parents cannot use measured_gain_pair; combine them with untried singles directly.
-        for parent in parents:
-            if "pose" not in parent["recipe"]:
-                continue
-            for _, recipes in base_families:
-                for variant in recipes:
-                    if (combined := combine(parent["recipe"], variant, replace=True)) and key(combined) not in tried:
-                        return {"family": "frontier refinement", "recipe": combined,
-                                "search_parent_sha256": parent["sha256"]}
+        if item := next((it for it in initial_orientations if key(it[1]) not in tried), None):
+            return {"family": item[0], "recipe": item[1], "serial": True, "geometry_repair": None}
+        for (pose, feature), count in pose_clusters.most_common():
+            options = ((name, dict(r, pose=pose) if pose is not None else r)
+                       for name, recipes in repair_families.items()
+                       if name != "hole clearance" or feature.startswith(("opening", "HoleIntrusion"))
+                       for r in recipes)
+            if chosen := next((it for it in chain(orientation_coverage, options) if key(it[1]) not in tried), None):
+                return {"family": chosen[0], "recipe": chosen[1], "serial": True,
+                        "geometry_repair": dict(pose=pose, feature=feature, family=chosen[0], failure_count=count)}
+        if control_geometry.get("hole_intrusion") and not any(r["family"] == "hole clearance" for r in eligible_trials()):
+            if recipe := next((r for r in compensation if key(r) not in tried), None):
+                return {"family": "hole clearance", "recipe": recipe, "serial": True, "geometry_repair": None}
+        return None
+
+    def choose_proposal(tried):
+        if not viable and (repair := geometry_repair(tried)):
+            return repair
 
         def excluded(recipe):
             if key(recipe) in tried:
                 return True
             settings = recipe.get("settings", {})
-            if settings.get("enable_support") == "1" and support_tuning.intersection(settings):
-                if support_seen.get(support_base(recipe)) == 0:
-                    return True
+            if (settings.get("enable_support") == "1" and support_tuning.intersection(settings)
+                    and support_seen.get(support_base(recipe)) == 0):
+                return True
             return (not protected and recipe.keys() == {"settings"}
                     and recipe["settings"].keys() <= uniform_settings
                     and _absent_motion_feature(recipe, control, baseline.config))
 
-        found = find_geometry_repair(tried)
-        if found[0] is not None:
-            (family, recipe), redirect = found
-            return {"family": family, "recipe": recipe,
-                    **({"serial": True, "geometry_repair": redirect} if redirect else {})}
         counts = Counter(r["family"] for r in chain(history, reservations))
-        for family in sorted(families, key=lambda f: counts[f]):
-            recipes = families[family]
-            pool = recipes() if callable(recipes) else recipes
-            if recipe := next((r for r in pool if not excluded(r)), None):
-                return {"family": family, "recipe": recipe}
+        priority = {family: i for i, (_, family) in enumerate(probes) if not counts[family]}
+        singles = ({"family": family, "recipe": recipe}
+                   for family in sorted(families, key=lambda f: (counts[f], priority.get(f, len(probes))))
+                   for recipe in families[family] if not excluded(recipe))
+        single = next(singles, None) if priority else None
+        if single and single["family"] in priority:
+            return single
+        if targeted := next((p for p in targeted_trials(tried) if key(p["recipe"]) not in tried), None):
+            return targeted
+        for parent in parents:
+            if "pose" not in parent["recipe"] or not _productive_trial(parent, control):
+                continue
+            for _, recipes in base_families:
+                for variant in recipes:
+                    if "pose" in variant:
+                        continue
+                    if (combined := combine(parent["recipe"], variant, replace=True)) and key(combined) not in tried:
+                        return {"family": "frontier refinement", "recipe": combined,
+                                "search_parent_sha256": parent["sha256"]}
+
+        return single or next(singles, None)
 
     opening_trials = (
         _covered_opening_trials(control_geometry, families, orientation_coverage, baseline.config,
@@ -1506,13 +1461,12 @@ def run_search(
         active = {}
         while active or not search_stopped():
             slots = budget - experimental_reserve - used - (finalist_reserve if viable else 1)
-            width = args.jobs + processes.max_slicers if pool is not None and viable else 1
+            width = args.jobs + (0 if tight_budget else processes.max_slicers) if pool is not None and viable else 1
             queued = []
             while not search_stopped() and slots > 0 and len(active) + len(queued) < width:
                 tried = {key(r["recipe"]) for r in history}
                 pending = {key(prepared[0]["recipe"]) for prepared in chain(active.values(), queued)}
-                item = next((it for it in opening_trials or () if not viable and key(it[1]) not in tried | pending), None)
-                proposal = {"family": item[0], "recipe": item[1]} if item else choose_proposal(tried | pending)
+                proposal = choose_proposal(tried | pending)
                 if proposal is None:
                     if not (active or queued):
                         print("No remaining eligible proposals. Verifying finalists.", flush=True)
@@ -1552,7 +1506,7 @@ def run_search(
                 prepared = active.pop(future)
                 yield (*prepared, future.result)
 
-    evaluated = {r["sha256"] for r in history if "gcode_sha256" in r}
+    evaluated = set()
 
     for row, state, signature, collect in dispatch_trials():
         if state is None:
@@ -1597,7 +1551,7 @@ def run_search(
                 print(f"  [{used}/{budget} budget used or reserved, {len(evaluated)} evaluated] "
                       f"{family} {row['replay_s']:.1f}s, {row['grams']:.2f}g, joint score {row['score']:.4f}", flush=True)
                 record_search_feedback(row)
-                if capacity_eligible([row]):
+                if _capacity_eligible(control, [row]):
                     refine(row)
         except MachineLimitError as exc:
             _mark_failure(row, exc)
@@ -1832,13 +1786,13 @@ def run_search(
         printable = candidate, state, verified
 
     failed_finalists, failed_backing, repair_attempted = set(), set(), False
-    shortlist_rows = [row for row in capacity_eligible(history)
+    shortlist_rows = [row for row in eligible_trials()
                       if "score" in row and not _unsupported_flow(row, env, control)
                       and (goal == "yolo" or _goal_floor_issue(control, row, goal) is None)]
     order, shortlist_rows = rank_finalists(shortlist_rows, control)
     native_budget = budget - experimental_reserve
 
-    checked = {r["sha256"] for r in fresh_scores}
+    checked = set()
     tried = {key(r["recipe"]) for r in history}
 
     def verify_finalist(proposal, state=None):
@@ -1939,12 +1893,11 @@ def run_search(
             winner = printable[0] if printable else control
             if winner["sha256"] == control["sha256"]:
                 if row is None or (failed_finalists and used + 1 == native_budget):
-                    fallback = _stock_motion_fallback(available, control, winner, set(), goal)
+                    fallback = _stock_motion_fallback(available, control, winner, goal)
                     if fallback and (row is None or _publication_rank(control, fallback, goal)["score"]
                                      > _publication_rank(control, row, goal)["score"]):
                         row = fallback
-            elif row is None and (pair := measured_gain_pair(gains, control, tried, incumbent=winner)):
-                recipe, _ = pair
+            elif row is None and (recipe := measured_gain_pair(gains, control, tried, incumbent=winner)):
                 tried.add(key(recipe))
                 try:
                     state = build_recipe(recipe)
@@ -2061,7 +2014,7 @@ def run_search(
         generator_controls="ordinary minimum walls, shells, support, brim and baseline floors bypassed",
         load_frame="original placed part axes, before candidate rotation",
         fixtures="opposing end eighths in part coordinates, layer-height-scale sections between them",
-        eligible_families=([probe_family] if speed_probe and probe_family not in families else []) + [family for family, _ in base_families],
+        eligible_families=[family for family, _ in base_families],
         rotations=rotations,
         structural_model="connected finite bead footprints and equal-area rectangular bead inertia, uncalibrated welds",
         fresh_finalist_reserve=finalist_reserve,

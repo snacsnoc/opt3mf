@@ -775,6 +775,7 @@ def analyze(
     modal_feedrate = max_possible_feedrate = 0.0
     travel_arcs = None
     speed_factor = 1.0
+    speed_backup = None
     flow_factor = 1.0
     arc_plane = "G17"
     absolute_arc_center = False
@@ -1073,7 +1074,7 @@ def analyze(
             **{"jerk" + axis: v for axis, v in zip("XYZE", jerk)},
             **{"limit" + axis: v for axis, v in zip("XYZE", max_v)},
             **wall_modes,
-        )
+        ) | {"feed": speed_factor}
 
     def trace_path(command, end, writable, center=None):
         nonlocal z_offsets
@@ -1569,6 +1570,9 @@ def analyze(
                 "M428",
             ):
                 coordinate_frame_known = False
+        if "feed" in ambiguous and cmd in ("G0", "G1", "G2", "G3"):
+            lines.close()
+            raise ReplayError(f"unresolved speed override at G-code line {line_number + 1}")
         if cmd == "G1" or cmd == "G0":
             g1_line_id += 1
             ax = parse_axes(code[1:])
@@ -1581,7 +1585,13 @@ def analyze(
         if cmd in ("M622", "M623"):
             conditional_depth = conditional_depth + 1 if cmd == "M622" else max(0, conditional_depth - 1)
         elif cmd == "M220":
-            factor = next((float(t[1:]) / 100 for t in code[1:] if t.startswith("S")), None)
+            if code[1:] == ["B"]:
+                speed_backup = None if conditional_depth or "feed" in ambiguous else speed_factor
+                continue
+            if code[1:] == ["R"]:
+                factor = speed_backup
+            else:
+                factor = next((float(t[1:]) / 100 for t in code[1:] if t.startswith("S")), None)
             if factor is None or not math.isfinite(factor) or factor <= 0:
                 lines.close()
                 raise ReplayError(f"unsupported speed override at G-code line {line_number + 1}")

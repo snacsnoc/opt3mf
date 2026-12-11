@@ -364,6 +364,13 @@ def _baseline_opening_deviation(failure, ring, islands, radius, allowed, oid, z,
     classification = "baseline_opening_obstruction"
     if allowed is not None:
         before = next((item for item in allowed if all(item.get(k) == v for k, v in match.items())), None)
+        if before is None:
+            # Layer-height changes can sample the same closed sliver on a nearby plane.
+            before = next((item for item in allowed if item["object_id"] == oid
+                           and item["mesh_opening_sha256"] == signature
+                           and item["classification"] == "configured_slice_gap_closing"
+                           and item["closing_radius_mm"] == radius
+                           and abs(item["z_mm"] - z) <= item["deepest"]["height_mm"] / 2), None)
         if (before is None or not {"kind", "depth_mm", "overlap_area_mm2", "classification"} <= before.keys()
                 or measurement["kind"] != before["kind"]):
             return False

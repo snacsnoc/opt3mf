@@ -45,6 +45,17 @@ def _filament_header_match(header: bytes, name: bytes):
     return re.search(rb"(?m)^(; total filament " + re.escape(name) + rb"\s*:\s*)([^\r\n]+)", header)
 
 
+def _filament_positions(ids, count):
+    """Bambu uses compact used-slot lists or padded lists indexed by physical slot."""
+    slots = sorted(map(int, ids))
+    if not slots or slots[0] >= 1:
+        if len(slots) == count:
+            return dict(zip(slots, range(count)))
+        if slots and slots[-1] <= count:
+            return {slot: slot - 1 for slot in slots}
+    raise ValueError("filament header does not cover the used filaments")
+
+
 def _add_kv(parent, tag, items):
     for k, v in items:
         ET.SubElement(parent, tag, key=k, value=str(v))
@@ -98,14 +109,16 @@ def write(path, project, verified, source, gcode, seconds):
     if len(diameters) != 1:
         raise ValueError("cannot verify physical nozzle assignments for a multi-nozzle print package")
     diameter, volume_type, lengths = diameters[0], cfg["nozzle_volume_type"], source.header["filament_mm_each"]
+    positions = _filament_positions(verified.filament_g, len(lengths))
     for fid, grams in verified.filament_g.items():
-        index = int(fid) - 1
-        if not 0 <= index < len(lengths):
-            raise ValueError(f"unresolved filament {fid}")
-        field = lambda k: cfg[k].split(",")[index].strip()
+        def field(k):
+            values = re.split(r"[;,]", cfg[k])
+            if int(fid) > len(values):
+                raise ValueError(f"unresolved filament {fid}")
+            return values[int(fid) - 1].strip()
         ET.SubElement(node, "filament", id=str(fid), tray_info_idx=field("filament_ids"),
                       type=field("filament_type"), color=field("filament_colour"),
-                      used_m=f"{lengths[index] / 1000:.5f}", used_g=f"{grams:.2f}", group_id="0",
+                      used_m=f"{lengths[positions[int(fid)]] / 1000:.5f}", used_g=f"{grams:.2f}", group_id="0",
                       nozzle_diameter=diameter, volume_type=volume_type)
     ET.SubElement(node, "nozzle", id="0", extruder_id="1", diameter=diameter, volume_type=volume_type)
     with zipfile.ZipFile(path, "w") as archive:
@@ -170,9 +183,18 @@ def _check_contents(file, seconds, *, expected=None, gcode_sha256=None, material
                     raise ValueError("missing per-tool G-code filament header")
                 return [_measurement(x) for x in m[2].split(b",")]
             gl, ml = header_nums(b"weight [g]"), header_nums(b"length [mm]")
+            if len(gl) != len(ml):
+                raise ValueError("G-code filament headers differ from package metadata")
+            if declared := re.search(rb"(?m)^; filament:\s*([^\r\n]+)", header):
+                if list(map(int, declared[1].split(b","))) != sorted(weights):
+                    raise ValueError("G-code filament IDs differ from package metadata")
+            positions = _filament_positions(weights, len(gl))
+            if any(g or m for i, (g, m) in enumerate(zip(gl, ml)) if i not in positions.values()):
+                raise ValueError("G-code header contains unreported filament")
             for f in used:
-                i = int(f.get("id")) - 1
-                if (not 0 <= i < min(len(gl), len(ml)) or abs(gl[i] - weights[i + 1]) > 0.011
+                fid = int(f.get("id"))
+                i = positions[fid]
+                if (abs(gl[i] - weights[fid]) > 0.011
                         or abs(_measurement(f.get("used_m")) * 1000 - ml[i]) > 0.0051):
                     raise ValueError("G-code filament headers differ from package metadata")
         scene = ET.fromstring(archive.read("3D/3dmodel.model"))
@@ -259,27 +281,28 @@ def replacement_material(data, before, after, verified, expected_delta):
     from .gcode import _tool_setting
 
     lengths, grams = list(before.header["filament_mm_each"]), {int(k): v for k, v in verified.filament_g.items()}
-    deltas = [0.0] * len(lengths)
+    positions = _filament_positions(grams, len(lengths))
+    deltas = dict.fromkeys(positions, 0.)
     for a, sign in ((before, -1), (after, 1)):
         for (_, tool), amount in a.extrusion_mm_by_feature_tool.items():
-            if not 0 <= tool < len(deltas):
+            if tool + 1 not in positions:
                 raise ValueError("cannot attribute commanded filament to a physical tool")
-            deltas[tool] += sign * amount
-    if any(abs(d - expected_delta.get(i, 0)) > 1e-4 for i, d in enumerate(deltas)):
+            deltas[tool + 1] += sign * amount
+    if (any(abs(d - expected_delta.get(fid - 1, 0)) > 1e-4 for fid, d in deltas.items())
+            or any(abs(v) > 1e-4 for tool, v in expected_delta.items() if tool + 1 not in positions)):
         raise ValueError("replayed extrusion differs from bounded replacements")
-    areas, volumes = [], []
-    for i, delta in enumerate(deltas):
-        area = math.pi * (_tool_setting(after.config, "filament_diameter", i, 0) / 2) ** 2
-        density = _tool_setting(after.config, "filament_density", i, 0)
-        if i + 1 not in grams or min(area, density) <= 0:
+    areas, volumes, weights = ([0.] * len(lengths) for _ in range(3))
+    for fid, i in positions.items():
+        area = math.pi * (_tool_setting(after.config, "filament_diameter", fid - 1, 0) / 2) ** 2
+        density = _tool_setting(after.config, "filament_density", fid - 1, 0)
+        if min(area, density) <= 0:
             raise ValueError("no matched native filament usage and density")
-        lengths[i] += delta
-        grams[i + 1] += delta * area * density / 1000
-        if min(grams[i + 1], lengths[i]) < 0:
+        lengths[i] += deltas[fid]
+        volumes[i] = deltas[fid] * area
+        grams[fid] += volumes[i] * density / 1000
+        if min(grams[fid], lengths[i]) < 0:
             raise ValueError("invalid final material estimate")
-        areas.append(area)
-        volumes.append(delta * area)
-    weights = [grams[i + 1] for i in range(len(lengths))]
+        areas[i], weights[i] = area, grams[fid]
     header, marker, body = data.partition(b"; HEADER_BLOCK_END")
     if not marker:
         raise ValueError("missing Bambu material header")

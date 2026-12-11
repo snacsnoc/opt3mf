@@ -217,7 +217,7 @@ class TestYoloVerification(unittest.TestCase):
         from opt3mf.geometry_checks import _baseline_opening_deviation
         outer = [(0, 0), (10, 0), (10, 10), (0, 10)]
         hole = [(4, 4), (5, 4), (5, 4.06), (4, 4.06)]
-        roads = [(1, 3.9, 9, 3.9, .6)]
+        roads = [(1, 3.9, 9, 3.9, .6, .2, "Outer wall", .3)]
         evidence = {}
         def check(allowed, radius=.049, ring=hole):
             section_integrity([outer, ring], roads, .4, z=1,
@@ -230,6 +230,7 @@ class TestYoloVerification(unittest.TestCase):
         check(baseline)
         with self.assertRaises(HoleIntrusion):
             check([{**baseline[0], "depth_mm": baseline[0]["depth_mm"] / 2}])
+        check([{**baseline[0], "z_mm": .99}])
         check(baseline, radius=.1)
         with self.assertRaises(HoleIntrusion):
             check(baseline, ring=[(4, 4), (5, 4), (5, 4.15), (4, 4.15)])

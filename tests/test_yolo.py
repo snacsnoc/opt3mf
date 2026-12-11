@@ -35,15 +35,14 @@ class YoloTests(unittest.TestCase):
         ]
         scoped = {"object_settings": {"12": {"inner_wall_speed": "300"}}}
         parents.insert(1, {"sha256": "scoped", "recipe": scoped, "score": 1.09, "replay_s": 83, "tolerance_s": 1})
-        recipe, parent = yolo.measured_gain_pair(parents, stock, set())
+        recipe = yolo.measured_gain_pair(parents, stock, set(), incumbent=parents[0])
         self.assertEqual(recipe, {**scoped, "settings": {"outer_wall_speed": "200",
                                                          "outer_wall_acceleration": "6000",
                                                          "slow_down_layer_time": "2"}})
-        self.assertEqual(parent, parents[0])
         winner = {"sha256": "combined", "recipe": recipe, "score": 1.15, "replay_s": 70, "tolerance_s": 1}
         tried = {yolo.key(row["recipe"]) for row in [winner, *parents]}
-        alternative, parent = yolo.measured_gain_pair([winner, *parents], stock, tried)
-        self.assertNotEqual(parent, winner)
+        alternative = yolo.measured_gain_pair([winner, *parents], stock, tried, incumbent=winner)
+        self.assertIsNotNone(alternative)
         self.assertNotIn(yolo.key(alternative), tried)
 
     def test_flow_checks_keep_their_reference(self):
@@ -79,6 +78,9 @@ class YoloTests(unittest.TestCase):
         self.assertIn("placement quality 90", yolo._goal_floor_issue(control, weak_piece, "balanced"))
         clean = {**control, "piece_quality_worst": 99, "weakest_capacity_ratio": 0.99}
         self.assertIsNone(yolo._goal_floor_issue(control, clean, "balanced"))
+        self.assertIsNone(yolo._goal_floor_issue(control, {**clean, "grams": 10.00000095}, "fast"))
+        self.assertEqual(yolo._goal_floor_issue(control, {**clean, "grams": 10.01}, "fast"),
+                         "filament increased beyond stock")
 
     def test_stock_motion_fallback_compares_on_replay_time(self):
         quality = {"air": {"bridge_anchors": {"unsupported_start": {"paths": 0}, "neither_end": {"paths": 0}}}}
@@ -90,7 +92,7 @@ class YoloTests(unittest.TestCase):
                        "geometry_feasible": True, "recipe": motion}
         replay_fast = {**control, "sha256": "b", "score": 1.10, "time_s": 900, "replay_s": 800,
                        "geometry_feasible": True, "recipe": motion}
-        pick = yolo._stock_motion_fallback([slicer_fast, replay_fast], control, incumbent, set())
+        pick = yolo._stock_motion_fallback([slicer_fast, replay_fast], control, incumbent)
         self.assertEqual(pick["sha256"], "b")
 
     def test_flow_extrapolation_with_hard_machine_bounds(self):
